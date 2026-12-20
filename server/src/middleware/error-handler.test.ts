@@ -25,6 +25,24 @@ function buildApp() {
     throw new Error('async sensitive internals');
   });
 
+  app.get('/body-parser-error/:type', (req, res, next) => {
+    next(
+      Object.assign(new Error('sensitive body-parser detail'), {
+        status: 400,
+        type: req.params.type,
+      }),
+    );
+  });
+
+  app.get('/unknown-http-error/:status', (req, res, next) => {
+    next(
+      Object.assign(new Error('sensitive unknown HTTP detail'), {
+        status: Number(req.params.status),
+        type: 'example.unknown',
+      }),
+    );
+  });
+
   app.use(notFoundHandler);
   app.use(createErrorHandler(createNullLogger()));
   return app;
@@ -62,6 +80,40 @@ describe('error handler (INV-01)', () => {
     expect(response.status).toBe(500);
     expect(response.body.error.code).toBe('INTERNAL');
     expect(JSON.stringify(response.body)).not.toContain('async sensitive');
+  });
+
+  it.each([
+    ['request.aborted', 'Request body was incomplete'],
+    ['request.size.invalid', 'Request body length did not match Content-Length'],
+  ])('INV-01: maps body-parser %s explicitly and safely', async (type, message) => {
+    const response = await supertest(buildApp()).get(`/body-parser-error/${type}`);
+
+    expect(response.status).toBe(400);
+    expect(response.body).toEqual({ error: { code: 'VALIDATION', message } });
+    expect(JSON.stringify(response.body)).not.toContain('sensitive');
+  });
+
+  it.each([413, 418, 422])(
+    'INV-01: does not flatten unknown HTTP status %i to a generic 400',
+    async (status) => {
+      const response = await supertest(buildApp()).get(`/unknown-http-error/${status}`);
+
+      expect(response.status).toBe(500);
+      expect(response.body).toEqual({
+        error: { code: 'INTERNAL', message: 'Internal server error' },
+      });
+      expect(JSON.stringify(response.body)).not.toContain('sensitive');
+    },
+  );
+
+  it('INV-01: treats prototype-like unknown error types as INTERNAL', async () => {
+    const response = await supertest(buildApp()).get('/body-parser-error/__proto__');
+
+    expect(response.status).toBe(500);
+    expect(response.body).toEqual({
+      error: { code: 'INTERNAL', message: 'Internal server error' },
+    });
+    expect(JSON.stringify(response.body)).not.toContain('sensitive');
   });
 
   it('INV-01: returns the canonical 404 shape for unmatched routes', async () => {

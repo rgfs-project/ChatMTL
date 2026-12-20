@@ -42,6 +42,40 @@ describe('app (INV-01)', () => {
     });
   });
 
+  it('INV-01: maps an unsupported charset without exposing parser details', async () => {
+    const response = await supertest(createApp(createNullLogger()))
+      .post('/api/health')
+      .set('Content-Type', 'application/json; charset=iso-8859-1')
+      .send('{}');
+
+    expect(response.status).toBe(400);
+    expect(response.body).toEqual({
+      error: {
+        code: 'VALIDATION',
+        message: 'Request body must use a supported UTF charset, such as UTF-8',
+      },
+    });
+    expect(JSON.stringify(response.body)).not.toContain('ISO-8859-1');
+    expect(JSON.stringify(response.body)).not.toContain('unsupported charset');
+  });
+
+  it('INV-01: maps an unsupported content encoding without exposing parser details', async () => {
+    const response = await supertest(createApp(createNullLogger()))
+      .post('/api/health')
+      .set('Content-Type', 'application/json')
+      .set('Content-Encoding', 'bogus')
+      .send('{}');
+
+    expect(response.status).toBe(400);
+    expect(response.body).toEqual({
+      error: {
+        code: 'VALIDATION',
+        message: 'Request body content encoding is not supported',
+      },
+    });
+    expect(JSON.stringify(response.body)).not.toContain('bogus');
+  });
+
   it('documents the JSON body limit used by the app', () => {
     expect(JSON_BODY_LIMIT).toBe('100kb');
   });
