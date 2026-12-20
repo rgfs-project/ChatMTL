@@ -638,15 +638,19 @@ export async function probeStream(
         done = true;
       }
     };
-    const consumeLine = (line: string) => {
-      // Account every complete line BEFORE handling or discarding it —
-      // comments, event:/id:/retry:/unknown fields, and blank separators
-      // included — so an oversized non-data line cannot bypass the cap, and a
-      // later valid terminal cannot retroactively clean an earlier oversized
-      // line. Only bytes after an already honored terminal event are exempt:
-      // parsing stops there and later lines are never accounted. All
-      // accounting is in UTF-8 wire bytes (+1 for the newline).
-      parsedBytes += wireBytes(line) + 1;
+    const consumeLine = (line: string, terminatorBytes: number) => {
+      // `line` is the complete line content WITHOUT its terminator;
+      // terminatorBytes is that terminator's actual wire length: 2 for CRLF,
+      // 1 for LF, 0 for an unterminated EOF line. Account every complete line
+      // BEFORE handling or discarding it — comments, event:/id:/retry:/
+      // unknown fields, and blank separators included — so an oversized
+      // non-data line cannot bypass the cap, and a later valid terminal cannot
+      // retroactively clean an earlier oversized line. Only bytes after an
+      // already honored terminal event are exempt: parsing stops there and
+      // later lines are never accounted. All accounting is in UTF-8 wire bytes
+      // and includes the exact terminator length, so CRLF lines count 2
+      // terminator bytes and an EOF line counts 0 (no phantom byte).
+      parsedBytes += wireBytes(line) + terminatorBytes;
       if (parsedBytes > MAX_PROBE_EVENT_BYTES) {
         facts.truncated = true;
         stopped = true;
@@ -661,7 +665,7 @@ export async function probeStream(
         let value = normalized.slice(5);
         if (value.startsWith(' ')) value = value.slice(1);
         dataLines.push(value);
-        dataSize += wireBytes(value) + 1;
+        dataSize += wireBytes(value) + terminatorBytes;
         if (dataSize > MAX_PROBE_EVENT_BYTES) {
           facts.truncated = true;
           stopped = true;
@@ -677,7 +681,8 @@ export async function probeStream(
           eof = true;
           buffer += decoder.decode();
           parsedBytes = 0;
-          if (buffer.length > 0) consumeLine(buffer);
+          // Unterminated EOF line: zero terminator bytes are added.
+          if (buffer.length > 0) consumeLine(buffer, 0);
           if (dataLines.length > 0) consume(dataLines.join('\n'));
           break;
         }
@@ -685,9 +690,12 @@ export async function probeStream(
         parsedBytes = 0;
         let newlineIndex: number;
         while ((newlineIndex = buffer.indexOf('\n')) >= 0) {
-          const line = buffer.slice(0, newlineIndex);
+          const raw = buffer.slice(0, newlineIndex);
           buffer = buffer.slice(newlineIndex + 1);
-          consumeLine(line);
+          // A trailing \r belongs to the terminator, not the line content:
+          // CRLF counts 2 terminator bytes, LF counts 1.
+          const crlf = raw.endsWith('\r');
+          consumeLine(crlf ? raw.slice(0, -1) : raw, crlf ? 2 : 1);
           // Stop immediately at the terminal chunk or bound, even when later
           // lines share the same network buffer.
           if (stopped || done) break;
@@ -700,7 +708,8 @@ export async function probeStream(
         // before it is handled or discarded, so oversized comments and other
         // non-data fields cannot bypass the cap; oversized individual data
         // events still fail via the per-event bound, and an unbounded leftover
-        // (no newline) still fails here. All accounting is in UTF-8 wire bytes.
+        // (no newline) still fails here. All accounting is in UTF-8 wire bytes
+        // with the exact terminator length (CRLF 2, LF 1, unterminated EOF 0).
         if (!stopped && !done && wireBytes(buffer) > MAX_PROBE_EVENT_BYTES) {
           facts.truncated = true;
           stopped = true;

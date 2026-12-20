@@ -558,20 +558,22 @@ describe('probe-provider truthfulness', () => {
   });
 
   /**
-   * Runs `run` with global fetch replaced by an upstream that answers with ONE
-   * coalesced read (a single enqueued chunk) and then holds the stream open,
-   * so buffer-bound behavior is deterministic instead of depending on TCP
-   * segmentation. `onCancel` fires only if the probe cancels the reader.
+   * Runs `run` with global fetch replaced by an upstream that answers with the
+   * given chunks (one read per chunk) and then either closes (EOF) or holds
+   * the stream open, so bound behavior is deterministic instead of depending
+   * on TCP segmentation. `onCancel` fires only if the probe cancels the reader.
    */
-  async function withSingleReadUpstream(
-    chunk: Uint8Array,
+  async function withChunkedUpstream(
+    chunks: readonly Uint8Array[],
     onCancel: () => void,
     run: () => Promise<void>,
+    options: { close?: boolean } = {},
   ): Promise<void> {
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
-        controller.enqueue(chunk);
-        // Held open: only client-side cancellation can close it.
+        for (const chunk of chunks) controller.enqueue(chunk);
+        if (options.close === true) controller.close();
+        // Otherwise held open: only client-side cancellation can close it.
       },
       cancel: onCancel,
     });
@@ -585,6 +587,35 @@ describe('probe-provider truthfulness', () => {
     } finally {
       globalThis.fetch = original;
     }
+  }
+
+  async function withSingleReadUpstream(
+    chunk: Uint8Array,
+    onCancel: () => void,
+    run: () => Promise<void>,
+  ): Promise<void> {
+    return withChunkedUpstream([chunk], onCancel, run);
+  }
+
+  /** Terminal chunk JSON padded with ASCII content to an exact byte length. */
+  function terminalJsonOfLength(targetBytes: number): string {
+    const base = JSON.stringify(chatChunk({ content: '' }, 'stop')).length;
+    const json = JSON.stringify(chatChunk({ content: 'x'.repeat(targetBytes - base) }, 'stop'));
+    if (json.length !== targetBytes) throw new Error('terminal padding math wrong');
+    return json;
+  }
+
+  /** Chunks of repeated empty CRLF data lines (`data:\r\n`), one read per chunk. */
+  function emptyCrlfDataLineChunks(totalLines: number, linesPerChunk = 1000): Uint8Array[] {
+    const encoder = new TextEncoder();
+    const chunks: Uint8Array[] = [];
+    let remaining = totalLines;
+    while (remaining > 0) {
+      const count = Math.min(linesPerChunk, remaining);
+      chunks.push(encoder.encode('data:\r\n'.repeat(count)));
+      remaining -= count;
+    }
+    return chunks;
   }
 
   it('honors a terminal chunk coalesced with oversized late lines in a single read', async () => {
@@ -847,5 +878,194 @@ describe('probe-provider truthfulness', () => {
     const props = await propsRowFor(4096.5);
     expect(props?.status).toBe('UNVERIFIED');
     expect(props?.detail).toContain('not a positive integer');
+  });
+
+  it('honors the cumulative data-event cap at the exact CRLF wire-byte boundary across reads', async () => {
+    // 499,000 empty CRLF data lines (2 wire bytes of data payload each) plus a
+    // terminal data line padded so the cumulative data payload lands on
+    // exactly 1,000,000 wire bytes: the cap (strictly greater) must not trip
+    // and the terminal must be honored.
+    const CAP = 1_000_000;
+    const emptyLines = 499_000;
+    const terminalJson = terminalJsonOfLength(CAP - emptyLines * 2 - 2);
+    const chunks = [
+      ...emptyCrlfDataLineChunks(emptyLines),
+      new TextEncoder().encode(`data: ${terminalJson}\r\n\r\n`),
+    ];
+    let upstreamCancelled = false;
+    await withChunkedUpstream(
+      chunks,
+      () => {
+        upstreamCancelled = true;
+      },
+      async () => {
+        const result = await probeStream(settings('http://127.0.0.1:9', 5_000), 'mock-model');
+        expect(result.facts.truncated).toBe(false);
+        expect(result.facts.cleanFinish).toBe(true);
+        expect(result.facts.finishes).toEqual(['stop']);
+        expect(result.finish.status).toBe('verified');
+      },
+    );
+    expect(upstreamCancelled).toBe(true);
+  }, 30_000);
+
+  it('trips the cumulative data-event cap one empty CRLF line past the wire-byte boundary', async () => {
+    const CAP = 1_000_000;
+    const emptyLines = 499_001;
+    const terminalJson = terminalJsonOfLength(CAP - 499_000 * 2 - 2);
+    const chunks = [
+      ...emptyCrlfDataLineChunks(emptyLines),
+      new TextEncoder().encode(`data: ${terminalJson}\r\n\r\n`),
+    ];
+    let upstreamCancelled = false;
+    await withChunkedUpstream(
+      chunks,
+      () => {
+        upstreamCancelled = true;
+      },
+      async () => {
+        const result = await probeStream(settings('http://127.0.0.1:9', 5_000), 'mock-model');
+        expect(result.facts.truncated).toBe(true);
+        expect(result.facts.cleanFinish).toBe(false);
+        expect(result.finish.status).toBe('UNVERIFIED');
+      },
+    );
+    expect(upstreamCancelled).toBe(true);
+  }, 30_000);
+
+  it('trips the cumulative data-event cap during repeated empty CRLF data lines alone', async () => {
+    // 500,001 empty CRLF data lines = 1,000,002 wire bytes of data payload:
+    // the cap trips at line 500,001, before EOF and before any terminal. The
+    // stream is held open so the reader cancel is observable.
+    let upstreamCancelled = false;
+    await withChunkedUpstream(
+      emptyCrlfDataLineChunks(500_001),
+      () => {
+        upstreamCancelled = true;
+      },
+      async () => {
+        const result = await probeStream(settings('http://127.0.0.1:9', 5_000), 'mock-model');
+        expect(result.facts.truncated).toBe(true);
+        expect(result.facts.cleanFinish).toBe(false);
+        expect(result.chunkShape.status).toBe('UNVERIFIED');
+      },
+    );
+    expect(upstreamCancelled).toBe(true);
+  }, 30_000);
+
+  it('accounts CRLF comment lines at the exact complete-line wire-byte boundary', async () => {
+    const CAP = 1_000_000;
+    const encoder = new TextEncoder();
+    const terminal = `data: ${JSON.stringify(chatChunk({ content: 'hi' }, 'stop'))}\n\n`;
+
+    // Boundary: comment content of CAP-2 bytes + CRLF = exactly CAP wire bytes
+    // in its own read: not over the cap, and the later terminal is honored.
+    let cancelledBoundary = false;
+    await withChunkedUpstream(
+      [encoder.encode(`:${'x'.repeat(CAP - 3)}\r\n`), encoder.encode(terminal)],
+      () => {
+        cancelledBoundary = true;
+      },
+      async () => {
+        const result = await probeStream(settings('http://127.0.0.1:9', 5_000), 'mock-model');
+        expect(result.facts.truncated).toBe(false);
+        expect(result.facts.cleanFinish).toBe(true);
+        expect(result.finish.status).toBe('verified');
+      },
+    );
+    expect(cancelledBoundary).toBe(true);
+
+    // Just over: one more content byte -> CAP+1 wire bytes -> truncated.
+    let cancelledOver = false;
+    await withChunkedUpstream(
+      [encoder.encode(`:${'x'.repeat(CAP - 2)}\r\n`), encoder.encode(terminal)],
+      () => {
+        cancelledOver = true;
+      },
+      async () => {
+        const result = await probeStream(settings('http://127.0.0.1:9', 5_000), 'mock-model');
+        expect(result.facts.truncated).toBe(true);
+        expect(result.facts.cleanFinish).toBe(false);
+      },
+    );
+    expect(cancelledOver).toBe(true);
+  });
+
+  it('accounts CRLF non-data field lines at the exact complete-line wire-byte boundary', async () => {
+    const CAP = 1_000_000;
+    const encoder = new TextEncoder();
+    const terminal = `data: ${JSON.stringify(chatChunk({ content: 'hi' }, 'stop'))}\n\n`;
+
+    // Boundary: 'event: ' (7 bytes) + CAP-9 content bytes + CRLF = CAP wire bytes.
+    let cancelledBoundary = false;
+    await withChunkedUpstream(
+      [encoder.encode(`event: ${'x'.repeat(CAP - 9)}\r\n`), encoder.encode(terminal)],
+      () => {
+        cancelledBoundary = true;
+      },
+      async () => {
+        const result = await probeStream(settings('http://127.0.0.1:9', 5_000), 'mock-model');
+        expect(result.facts.truncated).toBe(false);
+        expect(result.facts.cleanFinish).toBe(true);
+        expect(result.finish.status).toBe('verified');
+      },
+    );
+    expect(cancelledBoundary).toBe(true);
+
+    // Just over: CAP+1 wire bytes -> truncated.
+    let cancelledOver = false;
+    await withChunkedUpstream(
+      [encoder.encode(`event: ${'x'.repeat(CAP - 8)}\r\n`), encoder.encode(terminal)],
+      () => {
+        cancelledOver = true;
+      },
+      async () => {
+        const result = await probeStream(settings('http://127.0.0.1:9', 5_000), 'mock-model');
+        expect(result.facts.truncated).toBe(true);
+        expect(result.facts.cleanFinish).toBe(false);
+      },
+    );
+    expect(cancelledOver).toBe(true);
+  });
+
+  it('honors a valid terminal line exactly at the cap with no trailing LF at EOF', async () => {
+    // The unterminated EOF line's wire bytes are exactly CAP: zero terminator
+    // bytes may be added, so the terminal must be honored rather than rejected
+    // by a phantom newline byte.
+    const CAP = 1_000_000;
+    const line = `data: ${terminalJsonOfLength(CAP - 6)}`;
+    let upstreamCancelled = false;
+    await withChunkedUpstream(
+      [new TextEncoder().encode(line)],
+      () => {
+        upstreamCancelled = true;
+      },
+      async () => {
+        const result = await probeStream(settings('http://127.0.0.1:9', 5_000), 'mock-model');
+        expect(result.facts.truncated).toBe(false);
+        expect(result.facts.cleanFinish).toBe(true);
+        expect(result.facts.finishes).toEqual(['stop']);
+        expect(result.finish.status).toBe('verified');
+      },
+      { close: true },
+    );
+    // EOF already closed the stream, so no reader cancel is expected.
+    expect(upstreamCancelled).toBe(false);
+  });
+
+  it('rejects a terminal line one wire byte over the cap at EOF', async () => {
+    const CAP = 1_000_000;
+    const line = `data: ${terminalJsonOfLength(CAP - 5)}`;
+    await withChunkedUpstream(
+      [new TextEncoder().encode(line)],
+      () => undefined,
+      async () => {
+        const result = await probeStream(settings('http://127.0.0.1:9', 5_000), 'mock-model');
+        expect(result.facts.truncated).toBe(true);
+        expect(result.facts.cleanFinish).toBe(false);
+        expect(result.finish.status).toBe('UNVERIFIED');
+      },
+      { close: true },
+    );
   });
 });
