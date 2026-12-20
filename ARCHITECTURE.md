@@ -265,12 +265,17 @@ See contracts §6 and Phase 4 prompt.
   original error category. The deadline stays active through body
   consumption: a timeout while reading the `/v1/models` body maps to
   `PROVIDER_TIMEOUT` (504), not `PROVIDER_ERROR`. `/v1/models` JSON reads and
-  SSE event buffers are byte-bounded. Bounds apply incrementally: complete
-  events are parsed first and the byte cap applies only to the unparsed
-  leftover, so a single coalesced read whose valid terminal event is followed
-  by oversized late lines is honored (every later byte is ignored) instead of
-  being rejected before the terminal event is seen; oversized individual
-  events and unbounded leftovers still fail safely.
+  SSE event buffers are byte-bounded. Bounds apply incrementally and are
+  accounted in UTF-8 wire bytes (not UTF-16 code units): complete events are
+  parsed first, every complete line — comments, `event:`/`id:`/`retry:`/
+  unknown fields, and blank separators included — counts toward the per-batch
+  bound before it is handled or discarded, and the byte cap applies only to
+  the unparsed leftover. A single coalesced read whose valid terminal event is
+  followed by oversized late lines is honored (every later byte is ignored,
+  the only exemption) instead of being rejected before the terminal event is
+  seen; an earlier oversized complete line or event is never retroactively
+  cleaned by a later terminal, oversized individual data events still fail via
+  the per-event data bound, and unbounded leftovers still fail safely.
 - `scripts/probe-provider.ts` is gated on `LLAMA_BASE_URL` and writes only
   sanitized shapes/status/metadata to `docs/provider-notes.md`. Every note
   status is derived from actual sub-probes: closed ports, empty 200 streams,
@@ -282,14 +287,18 @@ See contracts §6 and Phase 4 prompt.
   consumption and cancels its reader immediately after the terminal chunk —
   including when later lines share the same network buffer — so a held-open
   response cannot turn an observed finish into a timeout. Like the provider,
-  the probe parses complete events incrementally and applies its byte cap only
-  to the unparsed leftover, so a coalesced read whose terminal event is
-  followed by oversized late lines is honored. HTTP error
+  the probe parses complete events incrementally, accounts every complete line
+  (including comments and other non-data fields) toward its per-batch bound
+  before discarding it, applies its byte cap only to the unparsed leftover,
+  and counts everything in UTF-8 wire bytes, so a coalesced read whose
+  terminal event is followed by oversized late lines is honored. HTTP error
   responses keep every principal streaming row **UNVERIFIED** (single-model
   and multi-model alike) and are recorded in a separate explicit
   verified-negative register row. Endpoint availability is never guessed:
-  `/props` context discovery is verified only for HTTP success with a numeric
-  `n_ctx`, and tokenize availability only for HTTP success with the expected
+  `/props` context discovery is verified only for HTTP success with a
+  positive-integer `n_ctx` (matching the provider contract; zero, negative,
+  and fractional values are negative evidence only), and tokenize availability
+  only for HTTP success with the expected
   object-with-`tokens`-array shape; 404/other negative responses are recorded
   as explicit negative evidence with the row left **UNVERIFIED**, and
   wrong-shape or over-bound bodies also stay **UNVERIFIED**. At most four discovered models are probed
@@ -586,6 +595,31 @@ resolves`) is tested, not only `CLOSED → Cancel`.
   Tests cover the default-fixture 404 JSON, wrong-shape 200, over-bound body,
   and valid-success cases, and the aggregate tokenize row preserves
   **UNVERIFIED** when evidence is missing.
+
+### Phase 2 fifth-review addendum (SSE wire bounds and context shape)
+
+- **Every complete line counts toward bounds (provider and probe)**: both SSE
+  readers now account every complete line — comments, `event:`/`id:`/`retry:`/
+  unknown fields, and blank separators included — toward the per-batch bound
+  in UTF-8 wire bytes before the line is handled or discarded. Oversized
+  comments and non-data fields can no longer bypass the caps, and a later
+  valid terminal cannot retroactively clean an earlier oversized line; only
+  bytes after an already honored terminal event are exempt. Deterministic
+  single-read regressions cover oversized comment and oversized non-data
+  field coalesced with a later valid terminal for both readers; all fail
+  against the pre-fix code.
+- **Wire-byte accounting**: all bounds in both readers (complete lines, data
+  payloads, unparsed leftovers) now count UTF-8 wire bytes via
+  `Buffer.byteLength` instead of UTF-16 code units, matching the documented
+  byte limits. Multibyte (`€`) boundary tests prove a line/leftover that is
+  under the cap in UTF-16 units but over it in wire bytes is rejected; with
+  `wireBytes` reverted to UTF-16 length these tests fail while the ASCII
+  oversized-line tests still pass, isolating the accounting change.
+- **`/props` context length validation**: context discovery is verified only
+  when `n_ctx` is a positive integer (`Number.isInteger(nCtx) && nCtx > 0`),
+  matching the provider contract. Zero, negative, and fractional values stay
+  **UNVERIFIED** with the observed value recorded as negative evidence;
+  valid positive-integer success and tokenize behavior are preserved.
 
 ### Specification discrepancies (left for specification owners)
 
