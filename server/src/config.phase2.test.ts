@@ -4,6 +4,7 @@ import {
   ConfigError,
   GENERATION_DEFAULTS,
   loadConfig,
+  MAX_TIMER_MS,
   PROVIDER_DEFAULTS,
   resolveGenerationSettings,
   resolveProviderSettings,
@@ -72,6 +73,16 @@ describe('Phase 2 configuration', () => {
   it('rejects heartbeat intervals longer than the contract maximum', () => {
     expect(() => loadConfig({ SSE_HEARTBEAT_MS: '15001' })).toThrow(/SSE_HEARTBEAT_MS/);
   });
+
+  it.each(['PROVIDER_TIMEOUT_MS', 'GENERATION_TTL_MS'] as const)(
+    'accepts the Node timer boundary and rejects larger %s delays',
+    (field) => {
+      const atBoundary = loadConfig({ [field]: String(MAX_TIMER_MS) });
+      expect(atBoundary[field]).toBe(MAX_TIMER_MS);
+      expect(() => loadConfig({ [field]: String(MAX_TIMER_MS + 1) })).toThrow(ConfigError);
+      expect(() => loadConfig({ [field]: String(MAX_TIMER_MS + 1) })).toThrow(new RegExp(field));
+    },
+  );
 
   it('does not echo embedded URL credentials in configuration errors', () => {
     expect(() => loadConfig({ LLAMA_BASE_URL: 'http://user:super-secret@127.0.0.1:8080' })).toThrow(

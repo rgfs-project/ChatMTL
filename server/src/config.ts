@@ -32,8 +32,17 @@ function validBaseUrl(value: string): boolean {
   }
 }
 
+/**
+ * Node clamps setTimeout delays above 2^31-1 ms to 1 ms (TimeoutOverflowWarning),
+ * which would turn a long timeout into an immediate one. Timer-backed settings
+ * are rejected above this boundary instead of being scheduled incorrectly.
+ */
+export const MAX_TIMER_MS = 2_147_483_647;
+
 const optionalPositiveInt = z.coerce.number().int().positive();
 const optionalNonNegativeInt = z.coerce.number().int().nonnegative();
+const optionalTimerMs = optionalPositiveInt.max(MAX_TIMER_MS);
+const optionalRetentionMs = optionalNonNegativeInt.max(MAX_TIMER_MS);
 
 /**
  * Environment configuration (phase-01 + phase-02).
@@ -52,10 +61,10 @@ const EnvSchema = z.object({
     .refine(validBaseUrl, 'must be a valid HTTP(S) URL without credentials, query, or fragment')
     .optional(),
   LLAMA_API_KEY: z.string().min(1).optional(),
-  PROVIDER_TIMEOUT_MS: optionalPositiveInt.optional(),
+  PROVIDER_TIMEOUT_MS: optionalTimerMs.optional(),
   DEFAULT_CONTEXT_TOKENS: optionalPositiveInt.optional(),
   MAX_OUTPUT_TOKENS: optionalPositiveInt.optional(),
-  GENERATION_TTL_MS: optionalNonNegativeInt.optional(),
+  GENERATION_TTL_MS: optionalRetentionMs.optional(),
   GENERATION_CAP: optionalPositiveInt.optional(),
   SSE_HEARTBEAT_MS: optionalPositiveInt.max(15_000).optional(),
 });
