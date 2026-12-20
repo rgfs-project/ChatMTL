@@ -207,33 +207,51 @@ Phase reports are delivered at the end of each phase and stored in the git histo
 
 ### Post-phase review bugfix addendum
 
-- The health UI now keeps polite status and assertive alert containers mounted
+- The health UI keeps polite status and assertive alert containers mounted
   while only their content changes. Network, HTTP, and malformed-response
-  failures have distinct, safe recovery copy. The pre-paint script honors
-  stored light/dark/system theme preferences, meta text uses the sans stack without a margin
-  `!important`, and contrast tests cover all text/surface token pairs plus
-  focus indicators.
+  failures have distinct, safe recovery copy. `shared/src/health.ts` now also
+  validates unknown JSON values before they reach `ready`: exactly `status`
+  and `version`, `status: "ok"`, and a string version are required.
 - At `c79e951`, `dev:server` changed from `tsx watch` to
   `node --watch --import tsx`. That commit's record reports manual Windows
   verification in direct and `concurrently` contexts, including proxy and
-  reload behavior; README now describes the actual command. The automated
-  `verify` script still exercises only the built production entry point.
-- A `dev:server` smoke leg and Windows CI job remain deferred. Node core cannot
-  guarantee Windows process-tree cleanup through the npm/cmd/watch chain:
-  `taskkill /T /F` is best-effort if an intermediate exits, so adding the check
-  could orphan processes. Graceful signal assertions remain POSIX-only; no
-  real POSIX-signal behavior is claimed on Windows. Real screen-reader
-  behavior also remains unverified.
+  reload behavior. The new automated check has a narrower, explicit scope.
+- `npm run verify` now runs the production smoke and
+  `scripts/verify-dev-server.mjs`. The latter reads the package command, fails
+  closed unless it is a simple direct `node ...` form, and spawns
+  `process.execPath` with saved arguments and `shell: false`. It uses a temporary
+  `DATA_DIR`, `PORT=0`, structured-log discovery, deadlines, captured output,
+  and an exact health DTO/version assertion.
+- CI runs all gates on `ubuntu-latest` and `windows-latest` with a 20-minute
+  timeout. POSIX smoke cleanup uses a detached process group with SIGTERM and
+  SIGKILL escalation. Windows preflights encoded CIM capture and taskkill,
+  records PID/creation-tick identities, terminates the matching direct root
+  tree, then re-captures and terminates only exact surviving identities
+  leaf-first under one absolute deadline. A second listening generation fails
+  as out of scope. Temporary `DATA_DIR` is preserved whenever cleanup cannot
+  be verified.
+- The dev smoke proves direct startup and HTTP serving only. It does **not**
+  prove `concurrently`, Vite proxy interaction, or watch reload. Windows
+  cleanup can verify only captured identities: a descendant outside the
+  captured parent chain, or a process whose identity cannot be confirmed, is
+  left untouched and reported as a residual limitation. Snapshot/taskkill is
+  not atomic, so creation ticks and command identity reduce but cannot eliminate
+  PID-reuse risk. Port checks never select a kill target; a surviving HTTP
+  listener fails the check, but a non-listening unrecorded child could escape
+  detection. CIM/taskkill preflight failure aborts before spawn. Real
+  POSIX-signal behavior is asserted only on POSIX, not Windows, and real
+  screen-reader behavior remains unverified.
 
 ### Specification discrepancies (left for specification owners)
 
-- Contracts §8 registers INV-01 through INV-28, while `VIBE.md` and the
-  invariant table above mention INV-29 through INV-31. Phase 4 also uses
-  INV-29 and `RATE_LIMITED`, although the contracts introduce that code in
-  Phase 12 and do not register INV-29.
-- `PLAN.md` describes 14 core phases plus five proposed extensions, but
-  `.Phases/` contains 17 phase prompts. README now reflects the actual prompt
-  inventory; `PLAN.md` was inspected and not silently rewritten.
-- Contracts §3.4 defines only four conversation block types for
-  `formatVersion: 1`, while the Phase 16 and Phase 17 prompts require a `tool`
-  block. No format or authoritative contract was changed in this bugfix.
+**Phase 2 is not blocked by these discrepancies.** Each affected later phase
+must stop at the boundary below for an owner decision. This bugfix does not
+resolve the conflicts or edit the contracts, `VIBE.md`, or phase prompts.
+
+| Discrepancy                                                                                       | Resolve by                                   | Required stop                                                                       |
+| ------------------------------------------------------------------------------------------------- | -------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Contracts §3.4 defines four block types, but Phase 16/17 require `tool`                           | **Before Phase 3 ships / the format freeze** | Phase 3 format freeze and affected Phase 16/17 tool work stop for an owner decision |
+| Phase 4 uses INV-29 and `RATE_LIMITED`; contracts introduce that code in Phase 12 and omit INV-29 | **Before Phase 4**                           | Phase 4 stops for an owner decision                                                 |
+| INV-31 is present outside the contracts' 28-invariant register                                    | **Before Phase 6**                           | Phase 6 stops for an owner decision                                                 |
+| INV-30 is present outside the contracts' 28-invariant register                                    | **Before Phase 7**                           | Phase 7 stops for an owner decision                                                 |
+| `PLAN.md` says 14 core + five proposed extensions; `.Phases/` contains 17 prompts                 | **Before Phase 15**                          | Phase 15 and later work stop for an owner decision                                  |

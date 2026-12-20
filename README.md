@@ -48,10 +48,12 @@ server/                     # Node 22 + Express 5 + TypeScript backend
 shared/                     # Shared types/DTOs via the @shared/* alias
 └── src/
     ├── errors.ts           # ErrorCode (Phase 1 codes) + canonical error DTO
-    ├── health.ts           # HealthResponse DTO + explicit builder
+    ├── health.ts           # HealthResponse DTO + builder + runtime guard
     └── version.ts          # APP_VERSION (test-locked to package.json)
 scripts/
-└── verify.mjs              # Build + real-server smoke test (ephemeral port)
+├── verify.mjs              # Build + production smoke test (ephemeral port)
+├── verify-dev-server.mjs   # Direct dev:server startup/HTTP smoke + cleanup
+└── verify-dev-server.test.mjs # Fail-closed command parser regressions
 .github/
 ├── workflows/ci.yml        # Every quality gate + npm audit on each push
 ├── workflows/codeql.yml    # CodeQL security analysis
@@ -153,11 +155,14 @@ single-process.
 | `lint`         | ESLint 9 flat config                                            |
 | `format`       | Prettier write                                                  |
 | `format:check` | Prettier check (CI gate)                                        |
-| `verify`       | Build, boot the real server on an ephemeral port, smoke-test it |
+| `verify`       | Build + production and direct `dev:server` smoke tests          |
 
 `dev:server` uses Node's built-in watch mode with `tsx` loaded through
 `--import`, replacing the former `tsx watch` command that could not start its
-child under `concurrently` on Windows.
+child under `concurrently` on Windows. `scripts/verify-dev-server.mjs` reads
+that command, accepts only a direct `node ...` form with `shell: false`, and
+checks startup plus the exact health DTO on an ephemeral port. It does not
+prove `concurrently`, proxy interaction, or watch reload.
 
 ### Building
 
@@ -172,7 +177,7 @@ npm run preview  # built client on http://localhost:4173 (proxies /api)
 ```bash
 npm test           # Unit + HTTP (Supertest) + client (jsdom) tests
 npm run test:watch # Watch mode
-npm run verify     # Build + real-server smoke test (health, 404, shutdown)
+npm run verify     # Production smoke + direct dev:server startup/HTTP smoke
 ```
 
 End-to-end Playwright tests are introduced in Phase 6. Invariants INV-01…INV-03
@@ -181,14 +186,16 @@ are covered by tests named with their invariant id; see
 
 ## CI
 
-On `ubuntu-latest`, every push and pull request runs
-(`.github/workflows/ci.yml`): `format:check`, `lint`, `typecheck`, `test`,
-`build`, `verify`, and `npm audit --omit=dev --audit-level=high` (blocks on
-high/critical findings). The Windows-specific `dev:server` watch path is not
-yet exercised by CI; see the post-phase verification addendum in
-[ARCHITECTURE.md](ARCHITECTURE.md). `.github/workflows/codeql.yml` runs CodeQL
-analysis for JavaScript/TypeScript, and `.github/dependabot.yml` opens weekly,
-grouped dependency PRs (production vs development).
+On `ubuntu-latest` and `windows-latest` (20-minute job timeout), every push and
+pull request runs (`.github/workflows/ci.yml`): `format:check`, `lint`,
+`typecheck`, `test`, `build`, `verify`, and
+`npm audit --omit=dev --audit-level=high` (blocks on high/critical findings).
+`verify` includes production and direct `dev:server` startup/HTTP smoke tests;
+it does not assert `concurrently`, proxy interaction, or watch reload. See the
+post-phase verification addendum in [ARCHITECTURE.md](ARCHITECTURE.md) for
+cleanup boundaries and residual limits. `.github/workflows/codeql.yml` runs
+CodeQL analysis for JavaScript/TypeScript, and `.github/dependabot.yml` opens
+weekly, grouped dependency PRs (production vs development).
 
 ## Data Storage
 
