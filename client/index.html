@@ -6,11 +6,20 @@
     <meta name="color-scheme" content="light dark" />
     <title>ChatDS</title>
     <script>
-      // Apply the color scheme before first paint to avoid a flash of the
-      // wrong theme (docs/DESIGN.md §8).
+      // Apply the stored or system color scheme before first paint to avoid a
+      // flash of the wrong theme (docs/DESIGN.md §8).
       (function () {
-        var dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-        var theme = dark ? 'dark' : 'light';
+        var storedTheme = null;
+        try {
+          storedTheme = window.localStorage.getItem('theme');
+        } catch {
+          // Storage can be unavailable in hardened browsing contexts.
+        }
+        var theme = storedTheme;
+        if (theme !== 'light' && theme !== 'dark') {
+          theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+        }
+        document.documentElement.classList.add(theme);
         document.documentElement.dataset.theme = theme;
         document.documentElement.style.colorScheme = theme;
       })();

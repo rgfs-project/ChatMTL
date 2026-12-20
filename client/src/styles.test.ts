@@ -4,11 +4,9 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 /**
- * Accessibility regression coverage (WCAG 2.1 AA, docs/DESIGN.md §9):
- * every foreground/background token pair used by the UI must keep a
- * contrast ratio of at least 4.5:1 for text in both themes. This test
- * parses the actual stylesheet tokens, so token changes that drop contrast
- * fail the suite.
+ * Accessibility regression coverage (WCAG 2.2 AA, docs/DESIGN.md §9).
+ * These tests parse the actual stylesheet tokens so token changes that drop
+ * text or focus-indicator contrast fail the suite.
  */
 const css = readFileSync(fileURLToPath(new URL('./styles.css', import.meta.url)), 'utf8');
 
@@ -43,32 +41,75 @@ const [lightBlock = '', darkBlock = ''] = css.split(":root[data-theme='dark']");
 const light = parseTokens(lightBlock);
 const dark = parseTokens(darkBlock);
 
-// Pairs actually used by the UI: text on backgrounds, muted meta text,
-// the accent button (default + hover surface), and status colors on surface.
-const PAIRS: Array<[string, string]> = [
-  ['color-text', 'color-bg'],
-  ['color-text-muted', 'color-bg'],
-  ['color-text-muted', 'color-surface'],
+const TEXT_FOREGROUNDS = [
+  'color-text',
+  'color-text-muted',
+  'color-accent',
+  'color-ok',
+  'color-error',
+];
+const SURFACES = ['color-bg', 'color-surface', 'color-surface-hover'];
+const TEXT_PAIRS = TEXT_FOREGROUNDS.flatMap((foreground) =>
+  SURFACES.map((background) => [foreground, background] as [string, string]),
+);
+
+// The accent focus outline can be adjacent to the page, status surface, or
+// hovered button surface. WCAG 1.4.11 requires at least 3:1 for this indicator.
+const FOCUS_INDICATOR_PAIRS: Array<[string, string]> = [
+  ['color-accent', 'color-bg'],
   ['color-accent', 'color-surface'],
   ['color-accent', 'color-surface-hover'],
-  ['color-ok', 'color-surface'],
-  ['color-error', 'color-surface'],
 ];
 
-describe('styles.css design tokens (WCAG 2.1 AA contrast)', () => {
-  it.each(PAIRS)('light theme: %s on %s has contrast >= 4.5:1', (fg, bg) => {
-    const foreground = light[fg];
-    const background = light[bg];
-    expect(foreground, `missing light token --${fg}`).toBeDefined();
-    expect(background, `missing light token --${bg}`).toBeDefined();
-    expect(contrastRatio(foreground ?? '', background ?? '')).toBeGreaterThanOrEqual(4.5);
-  });
+function expectContrast(
+  tokens: Record<string, string>,
+  pairs: Array<[string, string]>,
+  minimum: number,
+  theme: string,
+) {
+  return pairs.map(([fg, bg]) => ({
+    fg,
+    bg,
+    test: () => {
+      const foreground = tokens[fg];
+      const background = tokens[bg];
+      expect(foreground, `missing ${theme} token --${fg}`).toBeDefined();
+      expect(background, `missing ${theme} token --${bg}`).toBeDefined();
+      expect(contrastRatio(foreground ?? '', background ?? '')).toBeGreaterThanOrEqual(minimum);
+    },
+  }));
+}
 
-  it.each(PAIRS)('dark theme: %s on %s has contrast >= 4.5:1', (fg, bg) => {
-    const foreground = dark[fg];
-    const background = dark[bg];
-    expect(foreground, `missing dark token --${fg}`).toBeDefined();
-    expect(background, `missing dark token --${bg}`).toBeDefined();
-    expect(contrastRatio(foreground ?? '', background ?? '')).toBeGreaterThanOrEqual(4.5);
+describe('styles.css design tokens (WCAG 2.2 AA contrast)', () => {
+  it.each(expectContrast(light, TEXT_PAIRS, 4.5, 'light'))(
+    'light theme: $fg on $bg has text contrast >= 4.5:1',
+    ({ test }) => test(),
+  );
+
+  it.each(expectContrast(dark, TEXT_PAIRS, 4.5, 'dark'))(
+    'dark theme: $fg on $bg has text contrast >= 4.5:1',
+    ({ test }) => test(),
+  );
+
+  it.each(expectContrast(light, FOCUS_INDICATOR_PAIRS, 3, 'light'))(
+    'light theme: $fg focus indicator on $bg has non-text contrast >= 3:1',
+    ({ test }) => test(),
+  );
+
+  it.each(expectContrast(dark, FOCUS_INDICATOR_PAIRS, 3, 'dark'))(
+    'dark theme: $fg focus indicator on $bg has non-text contrast >= 3:1',
+    ({ test }) => test(),
+  );
+});
+
+describe('styles.css meta text regression', () => {
+  it('uses a specific selector, sans stack, and no !important margin workaround', () => {
+    const metaRule = css.match(/\.status \.meta\s*\{([^}]*)\}/s)?.[1];
+
+    expect(metaRule).toBeDefined();
+    expect(metaRule).toContain('margin: var(--space-1) 0 0;');
+    expect(metaRule).toContain('font-family: var(--font-sans);');
+    expect(metaRule).not.toContain('font-family: var(--font-mono);');
+    expect(metaRule).not.toContain('!important');
   });
 });

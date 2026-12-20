@@ -95,11 +95,11 @@ body {
   color: var(--color-error);
 }
 
-.meta {
-  margin-top: var(--space-1) !important;
+.status .meta {
+  margin: var(--space-1) 0 0;
   color: var(--color-text-muted);
   font-size: 13px;
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
 }
 
 .button {
