@@ -256,6 +256,24 @@ describe('authentication routes', () => {
     expect((await agent.get('/api/protected').expect(200)).body.user.role).toBe('admin');
   });
 
+  it('INV-17: demotion revokes every session immediately', async () => {
+    const ctx = await fixture();
+    const user = await createUser(ctx);
+    await ctx.users.setRole(user.id, 'admin');
+    const first = supertest.agent(ctx.app);
+    const second = supertest.agent(ctx.app);
+    expect((await login(first).expect(200)).body.user.role).toBe('admin');
+    expect((await login(second).expect(200)).body.user.role).toBe('admin');
+
+    await ctx.users.setRole(user.id, 'user');
+
+    await first.get('/api/protected').expect(401);
+    await second.get('/api/protected').expect(401);
+    expect((await first.get('/api/auth/session').expect(200)).body.state).toBe('unauthenticated');
+    expect((await second.get('/api/auth/session').expect(200)).body.state).toBe('unauthenticated');
+    expect((await login(first).expect(200)).body.user.role).toBe('user');
+  });
+
   it('INV-17: disabled and missing users are rejected after revocation', async () => {
     const ctx = await fixture();
     const user = await createUser(ctx);
