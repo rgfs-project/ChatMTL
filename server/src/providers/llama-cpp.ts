@@ -373,7 +373,17 @@ export class LlamaCppProvider implements Provider {
         }
         throw new ProviderError(ErrorCode.PROVIDER_ERROR);
       }
-      const payload = await readBoundedJson(response, MAX_MODELS_RESPONSE_BYTES);
+      let payload: unknown;
+      try {
+        payload = await readBoundedJson(response, MAX_MODELS_RESPONSE_BYTES);
+      } catch (error) {
+        // The deadline stays active through body consumption: a timeout while
+        // the body is still streaming is PROVIDER_TIMEOUT, not a generic
+        // provider error. Size-cap/parse failures keep their own category.
+        if (timedOut) throw new ProviderError(ErrorCode.PROVIDER_TIMEOUT);
+        if (controller.signal.aborted) throw new ProviderCancelledError();
+        throw error;
+      }
       return parseModelsPayload(payload);
     } catch (error) {
       throw normalizeProviderError(error);

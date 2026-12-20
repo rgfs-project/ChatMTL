@@ -255,11 +255,47 @@ describe('LlamaCppProvider', () => {
     });
   });
 
-  it('accepts final usage/timings metadata without treating it as content', async () => {
+  it('accepts usage/timings metadata before the terminal chunk without treating it as content', async () => {
     mock = await startMockProvider({
       onStream: (_request, response) => {
         response.writeHead(200, { 'Content-Type': 'text/event-stream' });
-        writeProviderData(response, chatChunk({ content: 'ok' }, 'stop'));
+        // Metadata-only chunk (no choices) arrives BEFORE any content/finish:
+        // this exercises the metadata branch of the chunk parser.
+        writeProviderData(response, { choices: [], usage: { total_tokens: 1 } });
+        writeProviderData(response, { usage: { total_tokens: 1 }, timings: { predicted_ms: 1 } });
+        writeProviderData(response, chatChunk({ content: 'ok' }));
+        writeProviderData(response, chatChunk({}, 'stop'));
+        writeProviderData(response, '[DONE]');
+        response.end();
+      },
+    });
+    let content = '';
+    let reasoning = '';
+    await provider().streamChat(
+      {
+        requestId: 'usage-before-terminal',
+        model: 'mock-model',
+        messages: [{ role: 'user', content: 'Hello' }],
+        maxOutputTokens: 10,
+      },
+      {
+        onContent: (delta) => {
+          content += delta;
+        },
+        onReasoning: (delta) => {
+          reasoning += delta;
+        },
+      },
+    );
+    expect(content).toBe('ok');
+    expect(reasoning).toBe('');
+  });
+
+  it('completes cleanly on [DONE] after metadata without any finish_reason', async () => {
+    mock = await startMockProvider({
+      onStream: (_request, response) => {
+        response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        writeProviderData(response, chatChunk({ content: 'ok' }));
         writeProviderData(response, { choices: [], usage: { total_tokens: 1 } });
         writeProviderData(response, '[DONE]');
         response.end();
@@ -268,7 +304,7 @@ describe('LlamaCppProvider', () => {
     let content = '';
     await provider().streamChat(
       {
-        requestId: 'usage',
+        requestId: 'done-without-finish',
         model: 'mock-model',
         messages: [{ role: 'user', content: 'Hello' }],
         maxOutputTokens: 10,
@@ -281,6 +317,50 @@ describe('LlamaCppProvider', () => {
       },
     );
     expect(content).toBe('ok');
+  });
+
+  it('ignores metadata and late chunks that arrive after the terminal chunk', async () => {
+    mock = await startMockProvider({
+      onStream: (_request, response) => {
+        response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        writeProviderData(response, chatChunk({ content: 'ok' }, 'stop'));
+        // Everything after the terminal chunk is never read.
+        writeProviderData(response, { choices: [], usage: { total_tokens: 99 } });
+        writeProviderData(response, chatChunk({ content: ' LATE' }));
+        writeProviderData(response, '[DONE]');
+        response.end();
+      },
+    });
+    let content = '';
+    await provider().streamChat(
+      {
+        requestId: 'post-terminal-metadata',
+        model: 'mock-model',
+        messages: [{ role: 'user', content: 'Hello' }],
+        maxOutputTokens: 10,
+      },
+      {
+        onContent: (delta) => {
+          content += delta;
+        },
+        onReasoning: () => undefined,
+      },
+    );
+    expect(content).toBe('ok');
+  });
+
+  it('maps a timeout while reading the /v1/models body to PROVIDER_TIMEOUT', async () => {
+    mock = await startMockProvider({
+      onModels: (_request, response) => {
+        response.writeHead(200, { 'Content-Type': 'application/json' });
+        // Headers plus a partial body, then the response is held open so the
+        // deadline fires during body consumption, not during the initial fetch.
+        response.write('{"data":[{"id":"mock-model"}]');
+      },
+    });
+    await expect(provider({ timeoutMs: 100 }).listModels()).rejects.toMatchObject({
+      code: ErrorCode.PROVIDER_TIMEOUT,
+    });
   });
 
   it('suppresses chunks that arrive after the terminal finish_reason chunk', async () => {
