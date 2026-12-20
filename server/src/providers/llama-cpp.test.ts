@@ -513,4 +513,104 @@ describe('LlamaCppProvider', () => {
       code: ErrorCode.PROVIDER_ERROR,
     });
   });
+
+  /**
+   * Builds a provider whose upstream answers with ONE coalesced read (a single
+   * enqueued chunk) and then holds the stream open, so buffer-bound behavior
+   * is deterministic instead of depending on TCP segmentation. `onCancel`
+   * fires only if the client cancels the upstream reader.
+   */
+  function singleReadProvider(chunk: Uint8Array, onCancel: () => void): LlamaCppProvider {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(chunk);
+        // Held open: only client-side cancellation can close it.
+      },
+      cancel: onCancel,
+    });
+    const fetchImpl = (() =>
+      Promise.resolve(
+        new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }),
+      )) as typeof fetch;
+    return new LlamaCppProvider({
+      baseUrl: 'http://127.0.0.1:9',
+      timeoutMs: 5_000,
+      maxOutputTokens: 10,
+      fetchImpl,
+    });
+  }
+
+  function streamRequest(requestId: string) {
+    return {
+      request: {
+        requestId,
+        model: 'mock-model',
+        messages: [{ role: 'user' as const, content: 'Hello' }],
+        maxOutputTokens: 10,
+      },
+      callbacks: { onContent: () => undefined, onReasoning: () => undefined },
+    };
+  }
+
+  it('honors a terminal event coalesced with oversized late lines in a single read', async () => {
+    // One read holds a valid terminal chunk followed by >1MB of late lines.
+    // The terminal event must be honored and every later byte ignored,
+    // instead of the whole read being rejected by the buffer bound first.
+    let upstreamCancelled = false;
+    const terminal = `data: ${JSON.stringify(chatChunk({ content: 'final', reasoning_content: 'think' }, 'stop'))}\n\n`;
+    const lateLine = `data: ${JSON.stringify(chatChunk({ content: 'LATE' }, 'length'))}\n\n`;
+    const giant = new TextEncoder().encode(
+      terminal + lateLine.repeat(Math.ceil(1_100_000 / lateLine.length)),
+    );
+    const injected = singleReadProvider(giant, () => {
+      upstreamCancelled = true;
+    });
+    let content = '';
+    let reasoning = '';
+    const { request } = streamRequest('coalesced-terminal');
+    await injected.streamChat(request, {
+      onContent: (delta) => {
+        content += delta;
+      },
+      onReasoning: (delta) => {
+        reasoning += delta;
+      },
+    });
+
+    expect(content).toBe('final');
+    expect(reasoning).toBe('think');
+    expect(upstreamCancelled).toBe(true);
+  });
+
+  it('still rejects an oversized unparsed leftover with no earlier terminal event', async () => {
+    // One read of >1MB with no newline: nothing is parsed, so the leftover
+    // bound must still fail safely and close the upstream.
+    let upstreamCancelled = false;
+    const giant = new TextEncoder().encode(`data: ${'x'.repeat(1_100_000)}`);
+    const injected = singleReadProvider(giant, () => {
+      upstreamCancelled = true;
+    });
+    const { request, callbacks } = streamRequest('oversized-leftover');
+
+    await expect(injected.streamChat(request, callbacks)).rejects.toMatchObject({
+      code: ErrorCode.PROVIDER_ERROR,
+    });
+    expect(upstreamCancelled).toBe(true);
+  });
+
+  it('still rejects an oversized complete event with no earlier terminal event', async () => {
+    // One read holding a single >1MB data event (newline-terminated) and no
+    // terminal: the per-event bound must still fail safely.
+    let upstreamCancelled = false;
+    const giant = new TextEncoder().encode(`data: ${'x'.repeat(1_100_000)}\n\n`);
+    const injected = singleReadProvider(giant, () => {
+      upstreamCancelled = true;
+    });
+    const { request, callbacks } = streamRequest('oversized-event');
+
+    await expect(injected.streamChat(request, callbacks)).rejects.toMatchObject({
+      code: ErrorCode.PROVIDER_ERROR,
+    });
+    expect(upstreamCancelled).toBe(true);
+  });
 });

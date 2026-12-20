@@ -254,10 +254,18 @@ async function consumeProviderSse(
         break;
       }
       buffer += decoder.decode(result.value, { stream: true });
-      if (buffer.length > MAX_PROVIDER_EVENT_BYTES) {
+      // Complete events are parsed incrementally first; the byte bound applies
+      // only to the unparsed leftover. A single coalesced read whose valid
+      // terminal event is followed by enough late lines to exceed the cap is
+      // honored (reading stops at the terminal event and every later byte in
+      // the read is ignored) instead of being rejected before the terminal
+      // event is seen. Oversized individual events still fail via the
+      // per-event data bound in consumeLine, and an unbounded leftover (no
+      // newline) still fails here.
+      stopped = consumeBuffer();
+      if (!stopped && buffer.length > MAX_PROVIDER_EVENT_BYTES) {
         throw new ProviderError(ErrorCode.PROVIDER_ERROR);
       }
-      stopped = consumeBuffer();
     }
     if (stopped && !completed) {
       try {
