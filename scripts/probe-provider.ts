@@ -41,6 +41,12 @@ export interface StreamProbeResult {
   finish: Observation;
   usage: Observation;
   reasoning: Observation;
+  /**
+   * Explicit verified-negative evidence when the endpoint answered with an
+   * HTTP error instead of a stream. Null when a 200 stream was received.
+   * HTTP errors are never clean stream evidence for the principal rows.
+   */
+  httpError: Observation | null;
   facts: StreamFacts;
 }
 
@@ -56,10 +62,15 @@ const MAX_PROBE_RETAINED_SHAPES = 5;
 const MAX_PROBE_FINISH_REASONS = 20;
 /** Cap on models listed individually in aggregated notes. */
 const MAX_PROBE_MODELS_REPORTED = 10;
+/**
+ * Cap on models actually probed, bounding sequential probe work and retained
+ * results. Overflow models are reported explicitly as UNVERIFIED.
+ */
+const MAX_PROBE_MODELS_PROBED = 4;
 /** Universal cap on any single note detail, with truncation reporting. */
 const MAX_NOTE_DETAIL_CHARS = 2_000;
 
-function boundDetail(detail: string): string {
+export function boundDetail(detail: string): string {
   return detail.length > MAX_NOTE_DETAIL_CHARS
     ? `${detail.slice(0, MAX_NOTE_DETAIL_CHARS)}…[truncated]`
     : detail;
@@ -88,6 +99,7 @@ function emptyObservations(reason: string): Observations {
     'Oversized-prompt error response',
     'Multi-model discovery',
     'Multi-model/router behavior',
+    'Streaming endpoint error responses',
   ];
   return Object.fromEntries(items.map((item) => [item, unverified(reason)]));
 }
@@ -414,6 +426,7 @@ export async function probeStream(
     finish: unverified('no streaming chunk observed; finish reasons UNVERIFIED'),
     usage: unverified('no streaming chunk observed; usage/timings behavior UNVERIFIED'),
     reasoning: unverified('no streaming chunk observed; reasoning_content behavior UNVERIFIED'),
+    httpError: null,
     facts,
   };
   const shapes: unknown[] = [];
@@ -492,13 +505,21 @@ export async function probeStream(
       signal: controller.signal,
     });
     if (!response.ok) {
+      // An HTTP error is not clean stream evidence: the principal streaming
+      // rows stay UNVERIFIED. The negative observation is recorded separately
+      // in httpError (verified-negative when the error body was read).
       const payload = await readBoundedPayload(response);
-      result.chunkShape = payload.ok
+      const noStream = `stream endpoint returned HTTP ${response.status}; no streaming behavior observed`;
+      result.chunkShape = unverified(`${noStream}; chunk shape UNVERIFIED`);
+      result.finish = unverified(`${noStream}; finish behavior UNVERIFIED`);
+      result.usage = unverified(`${noStream}; usage/timings behavior UNVERIFIED`);
+      result.reasoning = unverified(`${noStream}; reasoning_content behavior UNVERIFIED`);
+      result.httpError = payload.ok
         ? verified(
             `HTTP ${response.status}; sanitized error shape ${cleanDetail(safeShape(payload.value))}; upstream body omitted`,
           )
         : unverified(
-            `HTTP ${response.status} observed but the error body could not be read within bounds; shape UNVERIFIED; upstream body omitted`,
+            `HTTP ${response.status} observed but the error body could not be read within bounds; upstream body omitted`,
           );
       return result;
     }
@@ -527,6 +548,7 @@ export async function probeStream(
       if (shapes.length < MAX_PROBE_RETAINED_SHAPES) {
         shapes.push(safeShape(payload));
       }
+      let terminalInChunk = false;
       if (typeof payload === 'object' && payload !== null) {
         const record = payload as Record<string, unknown>;
         if ('usage' in record) facts.sawUsage = true;
@@ -547,12 +569,20 @@ export async function probeStream(
             } else {
               facts.finishesTruncated = true;
             }
+            terminalInChunk = true;
           }
           const delta = choiceRecord.delta;
           if (typeof delta === 'object' && delta !== null && 'reasoning_content' in delta) {
             facts.sawReasoning = true;
           }
         }
+      }
+      // Match provider behavior: the terminal chunk's own evidence is
+      // recorded, then consumption stops immediately — a held-open response
+      // cannot turn an observed finish into a timeout, and later lines (even
+      // ones sharing this network buffer) are never consumed.
+      if (terminalInChunk) {
+        done = true;
       }
     };
     const consumeLine = (line: string) => {
@@ -573,10 +603,12 @@ export async function probeStream(
       }
     };
 
+    let eof = false;
     try {
       while (!done && !stopped) {
         const chunk = await reader.read();
         if (chunk.done) {
+          eof = true;
           buffer += decoder.decode();
           if (buffer.length > 0) consumeLine(buffer);
           if (dataLines.length > 0) consume(dataLines.join('\n'));
@@ -593,13 +625,17 @@ export async function probeStream(
           const line = buffer.slice(0, newlineIndex);
           buffer = buffer.slice(newlineIndex + 1);
           consumeLine(line);
-          if (stopped) break;
+          // Stop immediately at the terminal chunk or bound, even when later
+          // lines share the same network buffer.
+          if (stopped || done) break;
         }
       }
     } catch {
       if (timedOut) facts.timedOut = true;
     }
-    if (stopped) {
+    if ((stopped || done) && !eof) {
+      // Stopped before EOF (terminal chunk or bound): cancel the reader so a
+      // held-open upstream socket is closed instead of awaited to timeout.
       try {
         await reader.cancel();
       } catch {
@@ -651,6 +687,7 @@ function noModelStreamResult(reason: string): StreamProbeResult {
     finish: unverified(reason),
     usage: unverified(reason),
     reasoning: unverified(reason),
+    httpError: null,
     facts: emptyFacts(),
   };
 }
@@ -658,13 +695,21 @@ function noModelStreamResult(reason: string): StreamProbeResult {
 /**
  * Aggregates per-model stream probes into the principal register rows without
  * collapsing to the first model: every model's evidence is preserved, and a
- * row is verified only when every model's stream completed cleanly.
+ * row is verified only when every model's stream completed cleanly (and, for
+ * finish reasons, every model reported affirmative evidence). Models that
+ * were discovered but not probed (cap/aggregate deadline) force every row
+ * UNVERIFIED with an explicit note — never silently omitted or upgraded.
  */
 function aggregateStreamProbes(
   streamProbes: Array<{ model: ModelSummary; probe: StreamProbeResult }>,
+  unprobedModels: ModelSummary[] = [],
 ): Pick<StreamProbeResult, 'chunkShape' | 'finish' | 'usage' | 'reasoning'> {
   if (streamProbes.length === 0) {
-    const empty = noModelStreamResult('no discovered model available');
+    const empty = noModelStreamResult(
+      unprobedModels.length > 0
+        ? `no model could be probed within the aggregate probe bound (${unprobedModels.length} discovered model(s) unprobed)`
+        : 'no discovered model available',
+    );
     return {
       chunkShape: empty.chunkShape,
       finish: empty.finish,
@@ -672,7 +717,7 @@ function aggregateStreamProbes(
       reasoning: empty.reasoning,
     };
   }
-  if (streamProbes.length === 1) {
+  if (streamProbes.length === 1 && unprobedModels.length === 0) {
     const only = streamProbes[0]!.probe;
     return {
       chunkShape: only.chunkShape,
@@ -709,23 +754,27 @@ function aggregateStreamProbes(
           .join('; ')}${truncation}); UNVERIFIED`,
       );
 
-  const finish = allClean
-    ? verified(
-        `per-model finish reason(s): ${reported
-          .map((entry) => {
-            const finishes =
-              entry.probe.facts.finishes.length > 0
-                ? entry.probe.facts.finishes
-                    .map((finish) => sanitizeNoteField(finish, 32))
-                    .join('/')
-                : 'none observed';
-            return `${label(entry)}: ${finishes}`;
-          })
-          .join('; ')}${truncation}`,
-      )
-    : unverified(
-        `only ${cleanCount} of ${streamProbes.length} model streams completed cleanly; per-model finish behavior UNVERIFIED`,
-      );
+  // Aggregate finish is verified only with affirmative evidence from every
+  // included model: clean [DONE] streams without any finish_reason must not
+  // be upgraded to verified finish behavior.
+  const allHaveFinishes = streamProbes.every((entry) => entry.probe.facts.finishes.length > 0);
+  const finish =
+    allClean && allHaveFinishes
+      ? verified(
+          `per-model finish reason(s): ${reported
+            .map((entry) => {
+              const finishes = entry.probe.facts.finishes
+                .map((finish) => sanitizeNoteField(finish, 32))
+                .join('/');
+              return `${label(entry)}: ${finishes}`;
+            })
+            .join('; ')}${truncation}`,
+        )
+      : unverified(
+          allClean
+            ? `clean streams completed but ${streamProbes.length - streamProbes.filter((entry) => entry.probe.facts.finishes.length > 0).length} of ${streamProbes.length} model(s) reported no finish_reason; aggregate finish behavior UNVERIFIED`
+            : `only ${cleanCount} of ${streamProbes.length} model streams completed cleanly; per-model finish behavior UNVERIFIED`,
+        );
 
   const usage = allClean
     ? verified(
@@ -757,7 +806,26 @@ function aggregateStreamProbes(
             : `only ${cleanCount} of ${streamProbes.length} model streams completed cleanly; reasoning_content behavior UNVERIFIED`,
         );
 
-  return { chunkShape, finish, usage, reasoning };
+  const rows = { chunkShape, finish, usage, reasoning };
+  if (unprobedModels.length === 0) {
+    return rows;
+  }
+  // Explicit overflow reporting: unprobed models downgrade every aggregate
+  // row to UNVERIFIED with their ids named — never silently omitted.
+  const note = `; ${unprobedModels.length} discovered model(s) not probed (model cap or aggregate deadline): ${unprobedModels
+    .slice(0, MAX_PROBE_MODELS_REPORTED)
+    .map((model) => sanitizeNoteField(model.id, 64))
+    .join(
+      ', ',
+    )}${unprobedModels.length > MAX_PROBE_MODELS_REPORTED ? ', …' : ''} — unobserved behavior UNVERIFIED`;
+  const downgrade = (observation: Observation): Observation =>
+    unverified(`${observation.detail}${note}`);
+  return {
+    chunkShape: downgrade(rows.chunkShape),
+    finish: downgrade(rows.finish),
+    usage: downgrade(rows.usage),
+    reasoning: downgrade(rows.reasoning),
+  };
 }
 
 export async function liveObservations(settings: ProviderSettings): Promise<Observations> {
@@ -771,14 +839,77 @@ export async function liveObservations(settings: ProviderSettings): Promise<Obse
   const tokenize = await probeTokenize(settings, '/tokenize');
   const tokenizeV1 = await probeTokenize(settings, '/v1/tokenize');
 
-  // Exercise every discovered model, not just the first, so multi-model and
-  // router observations reflect actual per-model probes.
+  // Exercise discovered models, not just the first, so multi-model and router
+  // observations reflect actual per-model probes. Work is bounded twice: at
+  // most MAX_PROBE_MODELS_PROBED models are probed (bounding retained
+  // results), and the whole phase shares one aggregate deadline budget so N
+  // stalling models cannot take N×timeout. Unprobed models are reported
+  // explicitly as UNVERIFIED, never silently omitted.
   const modelList = models ?? [];
   const streamProbes: Array<{ model: ModelSummary; probe: StreamProbeResult }> = [];
-  for (const model of modelList) {
-    streamProbes.push({ model, probe: await probeStream(settings, model.id) });
+  const unprobedModels: ModelSummary[] = [];
+  const phaseBudgetMs = Math.max(settings.timeoutMs * 2, 500);
+  const phaseDeadline = Date.now() + phaseBudgetMs;
+  for (let index = 0; index < modelList.length; index += 1) {
+    const model = modelList[index]!;
+    if (streamProbes.length >= MAX_PROBE_MODELS_PROBED) {
+      unprobedModels.push(...modelList.slice(index));
+      break;
+    }
+    const remainingMs = phaseDeadline - Date.now();
+    if (remainingMs <= 0) {
+      unprobedModels.push(...modelList.slice(index));
+      break;
+    }
+    streamProbes.push({
+      model,
+      probe: await probeStream(
+        { ...settings, timeoutMs: Math.min(settings.timeoutMs, remainingMs) },
+        model.id,
+      ),
+    });
   }
-  const stream = aggregateStreamProbes(streamProbes);
+  const stream = aggregateStreamProbes(streamProbes, unprobedModels);
+
+  // Explicit verified-negative row: HTTP error responses are recorded here,
+  // never as clean stream evidence in the principal rows. Verified only when
+  // every probed model has conclusive evidence (a read error body or a clean
+  // 200 stream); unprobed models downgrade the row like the principal rows.
+  const streamErrorRow = (() => {
+    if (streamProbes.length === 0) {
+      return unverified(
+        unprobedModels.length > 0
+          ? `no model could be probed within the aggregate probe bound (${unprobedModels.length} discovered model(s) unprobed)`
+          : 'no discovered model available',
+      );
+    }
+    const reported = streamProbes.slice(0, MAX_PROBE_MODELS_REPORTED);
+    const detail = reported
+      .map((entry) => {
+        const label = sanitizeNoteField(entry.model.id, 64);
+        if (entry.probe.httpError !== null) {
+          return `${label}: ${entry.probe.httpError.detail}`;
+        }
+        return `${label}: no HTTP error (HTTP 200 stream received)`;
+      })
+      .join('; ');
+    const conclusive = streamProbes.every(
+      (entry) =>
+        entry.probe.httpError?.status === 'verified' ||
+        (entry.probe.httpError === null &&
+          entry.probe.facts.sawChunk &&
+          entry.probe.facts.cleanFinish),
+    );
+    const observation = conclusive
+      ? verified(`per-model streaming endpoint responses: ${detail}`)
+      : unverified(`per-model streaming endpoint responses inconclusive: ${detail}`);
+    if (unprobedModels.length === 0) {
+      return observation;
+    }
+    return unverified(
+      `${observation.detail}; ${unprobedModels.length} discovered model(s) not probed (model cap or aggregate deadline) — unobserved behavior UNVERIFIED`,
+    );
+  })();
 
   const unknown = await probeError(settings, UNKNOWN_MODEL, 'probe');
   const oversized =
@@ -794,7 +925,16 @@ export async function liveObservations(settings: ProviderSettings): Promise<Obse
       return unverified('only one model discovered; router mode not established by this probe');
     }
     // A model counts as exercised only when its stream completed cleanly;
-    // partial streams (timeout/truncation/no terminal) do not count.
+    // partial streams (timeout/truncation/no terminal) do not count, and
+    // unprobed models make router behavior explicitly UNVERIFIED.
+    if (unprobedModels.length > 0) {
+      return unverified(
+        `${unprobedModels.length} of ${models.length} discovered models were not probed (model cap or aggregate deadline): ${unprobedModels
+          .slice(0, MAX_PROBE_MODELS_REPORTED)
+          .map((model) => sanitizeNoteField(model.id, 64))
+          .join(', ')} — per-model router behavior UNVERIFIED`,
+      );
+    }
     const exercised = streamProbes.filter(
       (entry) => entry.probe.facts.sawChunk && entry.probe.facts.cleanFinish,
     );
@@ -847,6 +987,7 @@ export async function liveObservations(settings: ProviderSettings): Promise<Obse
           ),
     'Multi-model/router behavior': multiModelBehavior,
     'Streaming finish reasons': stream.finish,
+    'Streaming endpoint error responses': streamErrorRow,
   };
 }
 

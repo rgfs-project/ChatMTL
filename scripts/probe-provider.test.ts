@@ -10,6 +10,7 @@ import {
   type RunningMockProvider,
 } from '../server/src/testing/mock-provider';
 import {
+  boundDetail,
   liveObservations,
   probeStream,
   renderNotes,
@@ -35,6 +36,21 @@ function settings(baseUrl: string, timeoutMs = 1_000): ProviderSettings {
 
 function statuses(observations: Observations): string[] {
   return Object.values(observations).map((observation) => observation.status);
+}
+
+/** A test deadline, not a sleep: the awaited condition must actually occur. */
+async function withDeadline<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
 }
 
 describe('probe-provider truthfulness', () => {
@@ -245,23 +261,166 @@ describe('probe-provider truthfulness', () => {
     expect(document).toContain('&amp;');
   });
 
-  it('caps distinct finish reasons with truncation reporting', async () => {
+  it('stops at the terminal chunk and closes a held-open upstream instead of timing out', async () => {
+    let markClosed!: () => void;
+    const upstreamClosed = new Promise<void>((resolve) => {
+      markClosed = resolve;
+    });
+    mock = await startMockProvider({
+      onStream: (_request, response) => {
+        response.on('close', () => markClosed());
+        response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        writeProviderData(response, chatChunk({ content: 'hi' }, 'stop'));
+        // Held open: no [DONE], no EOF. The probe must stop at the terminal
+        // chunk rather than wait for the 5s deadline.
+      },
+    });
+    const result = await probeStream(settings(mock.baseUrl, 5_000), 'mock-model');
+
+    expect(result.facts.cleanFinish).toBe(true);
+    expect(result.facts.timedOut).toBe(false);
+    expect(result.finish.status).toBe('verified');
+    expect(result.finish.detail).toContain('stop');
+    await withDeadline(upstreamClosed, 2_000, 'upstream close after terminal chunk');
+  });
+
+  it('ignores lines sharing the same network buffer after the terminal chunk', async () => {
     mock = await startMockProvider({
       onStream: (_request, response) => {
         response.writeHead(200, { 'Content-Type': 'text/event-stream' });
-        for (let index = 0; index < 25; index += 1) {
-          writeProviderData(response, chatChunk({ content: 'x' }, `reason-${index}`));
-        }
-        writeProviderData(response, '[DONE]');
+        // Terminal chunk and a late line in ONE write: the late line shares
+        // the buffer and must never be consumed.
+        response.write(
+          `data: ${JSON.stringify(chatChunk({ content: 'hi' }, 'stop'))}\n\n` +
+            `data: ${JSON.stringify(chatChunk({ content: 'LATE', reasoning_content: 'late' }, 'length'))}\n\n`,
+        );
         response.end();
       },
     });
     const result = await probeStream(settings(mock.baseUrl), 'mock-model');
 
-    expect(result.facts.finishesTruncated).toBe(true);
-    expect(result.facts.finishes.length).toBeLessThanOrEqual(20);
-    expect(result.finish.status).toBe('verified');
-    expect(result.finish.detail).toContain('[truncated]');
+    expect(result.facts.finishes).toEqual(['stop']);
+    expect(result.facts.sawReasoning).toBe(false);
+    expect(result.finish.detail).toContain('stop');
+    expect(result.finish.detail).not.toContain('length');
+  });
+
+  it('boundDetail caps total note length with truncation reporting', () => {
+    const capped = boundDetail('x'.repeat(5_000));
+    expect(capped.length).toBeLessThanOrEqual(2_020);
+    expect(capped).toContain('[truncated]');
+    expect(boundDetail('short')).toBe('short');
+  });
+
+  it('keeps principal rows UNVERIFIED on a single-model HTTP 500 and records a verified-negative row', async () => {
+    mock = await startMockProvider({
+      models: ['mock-model'],
+      onStream: (_request, response) => {
+        response.writeHead(500, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({ error: { message: 'upstream exploded' } }));
+      },
+    });
+    const observations = await liveObservations(settings(mock.baseUrl));
+
+    // An HTTP error is not clean stream evidence for the principal rows.
+    expect(observations['Streaming chunk shape and finish reasons']?.status).toBe('UNVERIFIED');
+    expect(observations['Streaming finish reasons']?.status).toBe('UNVERIFIED');
+    expect(observations['Final usage/timings chunk']?.status).toBe('UNVERIFIED');
+    expect(observations['reasoning_content behavior']?.status).toBe('UNVERIFIED');
+    // The negative observation is recorded in its own explicit row.
+    const errorRow = observations['Streaming endpoint error responses'];
+    expect(errorRow?.status).toBe('verified');
+    expect(errorRow?.detail).toContain('HTTP 500');
+    // Raw upstream bodies never reach the notes.
+    expect(JSON.stringify(observations)).not.toContain('upstream exploded');
+  });
+
+  it('keeps aggregate finish UNVERIFIED when clean models report no finish_reason', async () => {
+    mock = await startMockProvider({
+      models: ['alpha', 'beta'],
+      onStream: (_request, response) => {
+        response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        // Clean [DONE] completion with no finish_reason anywhere.
+        writeProviderData(response, chatChunk({ content: 'hi' }));
+        writeProviderData(response, '[DONE]');
+        response.end();
+      },
+    });
+    const observations = await liveObservations(settings(mock.baseUrl));
+
+    const finish = observations['Streaming finish reasons'];
+    expect(finish?.status).toBe('UNVERIFIED');
+    expect(finish?.detail).toContain('no finish_reason');
+    // Clean completion still verifies the shape row.
+    expect(observations['Streaming chunk shape and finish reasons']?.status).toBe('verified');
+  });
+
+  it('bounds aggregate probe time with many stalling models and reports overflow truthfully', async () => {
+    mock = await startMockProvider({
+      models: ['m1', 'm2', 'm3', 'm4', 'm5', 'm6', 'm7', 'm8', 'm9', 'm10'],
+      onStream: (request, response) => {
+        const body = request.body as { stream?: boolean };
+        if (body.stream === false) {
+          // Error probes answer quickly; only stream probes stall.
+          response.writeHead(404, { 'Content-Type': 'application/json' });
+          response.end(JSON.stringify({ error: 'nope' }));
+          return;
+        }
+        response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        writeProviderData(response, chatChunk({ content: 'x' }));
+        // Every stream probe stalls after one chunk.
+      },
+    });
+    const start = Date.now();
+    const observations = await liveObservations(settings(mock.baseUrl, 500));
+    const elapsed = Date.now() - start;
+
+    // Unbounded sequential probing would take ~10×500ms for the stream phase
+    // alone; the aggregate budget is max(2×500, 500) = 1000ms.
+    expect(elapsed).toBeLessThan(3_000);
+    const streamProbeCount = mock.requests.filter(
+      (request) =>
+        request.url === '/v1/chat/completions' &&
+        (request.body as { stream?: boolean }).stream === true,
+    ).length;
+    expect(streamProbeCount).toBeLessThanOrEqual(4);
+
+    const multi = observations['Multi-model/router behavior'];
+    expect(multi?.status).toBe('UNVERIFIED');
+    expect(multi?.detail).toContain('not probed');
+    expect(multi?.detail).toContain('m10');
+    const finish = observations['Streaming finish reasons'];
+    expect(finish?.status).toBe('UNVERIFIED');
+    expect(finish?.detail).toContain('not probed');
+  });
+
+  it('caps the number of models probed and reports clean-model overflow explicitly', async () => {
+    mock = await startMockProvider({
+      models: ['m1', 'm2', 'm3', 'm4', 'm5', 'm6'],
+      onStream: (_request, response) => {
+        response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        writeProviderData(response, chatChunk({ content: 'hi' }, 'stop'));
+        writeProviderData(response, '[DONE]');
+        response.end();
+      },
+    });
+    const observations = await liveObservations(settings(mock.baseUrl));
+
+    const streamProbeCount = mock.requests.filter(
+      (request) =>
+        request.url === '/v1/chat/completions' &&
+        (request.body as { stream?: boolean }).stream === true,
+    ).length;
+    expect(streamProbeCount).toBe(4);
+
+    // Overflow models are named and UNVERIFIED, not silently omitted.
+    const multi = observations['Multi-model/router behavior'];
+    expect(multi?.status).toBe('UNVERIFIED');
+    expect(multi?.detail).toContain('m5');
+    expect(multi?.detail).toContain('m6');
+    const finish = observations['Streaming finish reasons'];
+    expect(finish?.status).toBe('UNVERIFIED');
+    expect(finish?.detail).toContain('not probed');
   });
 
   it('aggregates differing second-model evidence into the principal rows', async () => {
