@@ -2,7 +2,7 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import App from './App';
+import HealthStatus from './HealthStatus';
 
 // React 19 requires this flag when rendering inside act() in tests.
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -33,11 +33,11 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-describe('App health status UI', () => {
+describe('HealthStatus health status UI', () => {
   it('shows the loading state, then the health result with its version', async () => {
     fetchMock.mockResolvedValue(jsonResponse({ status: 'ok', version: '0.1.0' }));
 
-    render(<App />);
+    render(<HealthStatus />);
 
     expect(screen.getByRole('status').textContent).toContain('Checking server status');
     expect(await screen.findByText('Server is running.')).toBeTruthy();
@@ -55,7 +55,7 @@ describe('App health status UI', () => {
       .mockReturnValueOnce(initialRequest.promise)
       .mockReturnValueOnce(recheckRequest.promise);
 
-    render(<App />);
+    render(<HealthStatus />);
 
     const statusRegion = screen.getByRole('status');
     const alertRegion = screen.getByRole('alert');
@@ -96,7 +96,7 @@ describe('App health status UI', () => {
       jsonResponse({ error: { code: 'INTERNAL', message: 'Internal server error' } }, false, 500),
     );
 
-    render(<App />);
+    render(<HealthStatus />);
 
     expect(await screen.findByText('The server returned an error.')).toBeTruthy();
     expect(screen.getByText('Internal server error')).toBeTruthy();
@@ -107,7 +107,7 @@ describe('App health status UI', () => {
   it('shows actionable network guidance without raw browser error text', async () => {
     fetchMock.mockRejectedValue(new TypeError('Failed to fetch'));
 
-    render(<App />);
+    render(<HealthStatus />);
 
     expect(await screen.findByText('Cannot connect to the server.')).toBeTruthy();
     expect(
@@ -129,7 +129,7 @@ describe('App health status UI', () => {
   ])('shows the safe invalid-response state for %s', async (_label, body) => {
     fetchMock.mockResolvedValue(jsonResponse(body));
 
-    render(<App />);
+    render(<HealthStatus />);
 
     expect(await screen.findByText('The server returned an invalid response.')).toBeTruthy();
     expect(screen.getByText('Select Check again to retry.')).toBeTruthy();
@@ -145,7 +145,7 @@ describe('App health status UI', () => {
       json: () => Promise.reject(new SyntaxError('Unexpected token <')),
     } as unknown as Response);
 
-    render(<App />);
+    render(<HealthStatus />);
 
     expect(await screen.findByText('The server returned an invalid response.')).toBeTruthy();
     expect(screen.getByText('Select Check again to retry.')).toBeTruthy();
@@ -156,7 +156,7 @@ describe('App health status UI', () => {
   it('ignores aborted requests without replacing the persistent regions', async () => {
     fetchMock.mockRejectedValue(new DOMException('Aborted', 'AbortError'));
 
-    render(<App />);
+    render(<HealthStatus />);
 
     const statusRegion = screen.getByRole('status');
     const alertRegion = screen.getByRole('alert');
@@ -178,7 +178,7 @@ describe('App health status UI', () => {
       )
       .mockResolvedValueOnce(jsonResponse({ status: 'ok', version: '0.1.0' }));
 
-    render(<App />);
+    render(<HealthStatus />);
     expect(await screen.findByText('The server returned an error.')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
