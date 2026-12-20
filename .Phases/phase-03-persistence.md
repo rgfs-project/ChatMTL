@@ -83,6 +83,6 @@ Auth, multiple users, admin, uploads (the `attachments` attribute is parsed and 
 All gates pass. `README.md` documents the single-process limitation and the backup expectation (back up all of `data/`; `index/` is optional). `ARCHITECTURE.md` is updated with INV-07 to INV-14.
 
 Commit: `feat(phase-3): canonical markdown persistence, derived index, atomic durable writes`
-Tag: `phase-3`
+Tag: only when explicitly requested by the owner; otherwise leave the local phase branch untagged
 
 Deliver the phase report and **STOP**.

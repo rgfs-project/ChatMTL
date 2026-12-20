@@ -1,6 +1,6 @@
 # Phase 16 — Web Search
 
-Read `VIBE.md`, `.Phases/00-contracts.md`, `ARCHITECTURE.md`, and `docs/research/unsloth-web-search-findings.md`. Follow the workflow in contracts §10.
+Read `VIBE.md`, `.Phases/00-contracts.md`, `ARCHITECTURE.md`, and `docs/research/unsloth-web-search-findings.md`. Follow the workflow in contracts §10. The authoritative inventory is 17 phases; research-document references to Phases 18/19 are historical and add no implementation phases.
 
 ## Goal
 
@@ -71,6 +71,6 @@ Server-side web search tool the LLM can invoke during generation. No API keys �
 All gates pass. `ARCHITECTURE.md` updated with search tool architecture. `README.md` documents configuration.
 
 Commit: `feat(phase-16): server-side web search tool`
-Tag: `phase-16`
+Tag: only when explicitly requested by the owner; otherwise leave the local phase branch untagged
 
 Deliver the phase report and **STOP**.

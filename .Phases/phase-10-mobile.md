@@ -31,6 +31,6 @@ Native packaging, offline/PWA, push notifications, final visual polish, uploads 
 All gates pass, and the layout behaves intentionally at all three sizes. The phase report includes screenshots from the Playwright runs at each size.
 
 Commit: `feat(phase-10): responsive layout and mobile interaction model`
-Tag: `phase-10`
+Tag: only when explicitly requested by the owner; otherwise leave the local phase branch untagged
 
 Deliver the phase report and **STOP**.

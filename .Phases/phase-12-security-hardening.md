@@ -17,7 +17,7 @@ A concrete security review and hardening pass across everything built in Phases 
 - **Model validation**: still authoritative, including hidden models and capability checks.
 - **Filesystem**: review every path constructor (chats, index, attachments, sessions, generations, audit) for traversal and request-controlled components (INV-12, INV-28).
 - **Uploads**: sniffing, SVG/HTML rejection, serving headers, sandbox CSP, quota, decompression-bomb-style oversized image dimensions (reject above a pixel limit).
-- **Rate limiting**: login/register (per IP + per username), generation start, uploads, and admin mutations → `RATE_LIMITED` with `Retry-After`. Document that limits are per process.
+- **Rate limiting**: Phase 4 already introduced basic auth-endpoint limits and `RATE_LIMITED`; this phase owns the full strategy across login/register (per IP + per username), generation start, uploads, and admin mutations → `RATE_LIMITED` with `Retry-After`. Document that limits are per process.
 - **Resource limits**: JSON and multipart body sizes, header size, max concurrent SSE connections per user and globally, max concurrent generations per user, and provider response size caps.
 - **Headers/CSP**: Helmet or equivalent; strict CSP (`default-src 'self'`, no `unsafe-inline` scripts in production, `object-src 'none'`, `frame-ancestors 'none'`), `Referrer-Policy`, `Permissions-Policy`. Development may relax only what Vite HMR needs, in a clearly separated config. Production is never weakened for tests.
 - **Error leakage**: no stack traces, upstream bodies, filesystem paths, or secrets in any error, for any code path (fuzz a sample of routes with malformed input).
@@ -44,6 +44,6 @@ New features. Distributed rate limiting.
 The security review section in `ARCHITECTURE.md` (or `SECURITY.md`) is complete; all exceptions are documented; all hardening tests pass.
 
 Commit: `chore(phase-12): security hardening, rate limits, csp, dependency audit`
-Tag: `phase-12`
+Tag: only when explicitly requested by the owner; otherwise leave the local phase branch untagged
 
 Deliver the phase report and **STOP**.

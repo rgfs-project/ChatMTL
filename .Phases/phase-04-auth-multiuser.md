@@ -67,6 +67,6 @@ Admin UI and admin routes, password reset via email, email verification, OAuth, 
 All gates pass. `ARCHITECTURE.md` is updated (auth model, session storage, CSRF, rate limiting, INV-15 to INV-17, INV-29). `README.md` documents first-admin creation.
 
 Commit: `feat(phase-4): authentication, sessions, authorization, and multiuser isolation`
-Tag: `phase-4`
+Tag: only when explicitly requested by the owner; otherwise leave the local phase branch untagged
 
 Deliver the phase report and **STOP**.

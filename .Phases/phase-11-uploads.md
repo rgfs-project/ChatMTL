@@ -68,6 +68,6 @@ PDF/Office text extraction, RAG over attachments, sharing attachments across use
 All gates pass. `ARCHITECTURE.md` is updated (attachment storage, lifecycle, serving policy, INV-27/28). `README.md` documents the limits and that attachments are part of `data/` backups.
 
 Commit: `feat(phase-11): attachments with sniffed types, quotas, and model capability checks`
-Tag: `phase-11`
+Tag: only when explicitly requested by the owner; otherwise leave the local phase branch untagged
 
 Deliver the phase report and **STOP**.

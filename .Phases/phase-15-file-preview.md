@@ -11,7 +11,7 @@ Inline preview for attachments in the transcript. Images render inline. Text/cod
 ### Image preview
 
 - Images (PNG, JPEG, WebP, GIF) render inline in the message, max-height constrained
-- Click opens the existing media viewer (already built)
+- Click opens the media viewer implemented in this phase; the authoritative 17-phase inventory has no separate media-viewer phase
 - Lazy load: `loading="lazy"` on all image tags
 
 ### Text/code preview
@@ -53,6 +53,6 @@ Inline preview for attachments in the transcript. Images render inline. Text/cod
 All gates pass. `ARCHITECTURE.md` updated with preview rendering pipeline.
 
 Commit: `feat(phase-15): inline file preview for attachments`
-Tag: `phase-15`
+Tag: only when explicitly requested by the owner; otherwise leave the local phase branch untagged
 
 Deliver the phase report and **STOP**.

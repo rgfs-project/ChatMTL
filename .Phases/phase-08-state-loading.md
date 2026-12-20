@@ -51,6 +51,6 @@ New product features. If a missing server capability blocks correct behavior, do
 All gates pass. The phase report includes timing evidence of concurrent loading. `ARCHITECTURE.md` documents the client data layer, identity-confirmed reconciliation with `latestAttempt` used only as conversation-level evidence, and INV-20/23.
 
 Commit: `feat(phase-8): resilient client state, loading, and request lifecycle`
-Tag: `phase-8`
+Tag: only when explicitly requested by the owner; otherwise leave the local phase branch untagged
 
 Deliver the phase report and **STOP**.

@@ -4,10 +4,11 @@
 
 ChatDS is a self-hosted, multi-user chat application built in incremental phases. Each phase delivers working software and passes all quality gates before the next begins. The architecture prioritizes user ownership of data, provider independence, and security.
 
-**Core phases**: 14 (Foundation → Visual Polish)
-**Extension phases**: 5 proposed (Media Viewer, Tool-Use Framework, ZIM/Kiwix, Web Browsing, Auto Compaction)
-**Estimated timeline**: 14-20 weeks core + 4-6 weeks extensions
+**Authoritative phases**: 17 (`.Phases/phase-01-foundation.md` through `.Phases/phase-17-kiwix.md`)
+**Inventory rule**: the 17 saved phase prompts are authoritative; the earlier 14+5 grouping is superseded
+**Estimated timeline**: maintained against the 17-phase inventory, not the superseded 14+5 schedule
 **Team size**: 1-2 developers
+**Inventory mapping**: Media viewer belongs to Phase 15; tool blocks/live tools to Phases 3/16/17; web search to Phase 16. Auto compaction and separate Phase 18/19 work are outside this 17-phase goal.
 
 ---
 
@@ -486,7 +487,7 @@ Three states during generation:
 
 **Quality gates**: Cross-user isolation verified, CSRF on all state-changing routes
 
-**Invariants**: INV-15, INV-16, INV-17
+**Invariants**: INV-15, INV-16, INV-17, INV-29
 
 ---
 
@@ -525,7 +526,7 @@ Three states during generation:
 
 **Quality gates**: Disconnect/reconnect without data loss, restart recovery works
 
-**Invariants**: INV-20, INV-21
+**Invariants**: INV-20, INV-21, INV-31 (streaming reduced motion)
 
 ---
 
@@ -552,7 +553,7 @@ Three states during generation:
 
 **Quality gates**: XSS payloads render inert, scroll behavior correct
 
-**Invariants**: INV-22
+**Invariants**: INV-22, INV-30, INV-31
 
 ---
 
@@ -682,7 +683,7 @@ Three states during generation:
 
 **Quality gates**: 10/10 test runs pass, all invariants proven
 
-**Invariants**: All 28 invariants audited
+**Invariants**: All 31 invariants audited
 
 ---
 
@@ -707,6 +708,54 @@ Three states during generation:
 **Quality gates**: Axe scans pass, keyboard navigation works, contrast ratios met
 
 **Invariants**: None new
+
+---
+
+### Phase 15: File Preview
+
+**Goal**: Inline attachment previews in the transcript
+
+**Deliverables**:
+
+- Inline lazy-loaded image previews and the media viewer referenced by this phase
+- Collapsible text/code previews with on-demand full content
+- Metadata and download links for other file types
+
+**Quality gates**: Image aspect ratio, text line counts, expand/collapse, and download behavior verified
+
+**Invariants**: Existing attachment invariants INV-27 and INV-28
+
+---
+
+### Phase 16: Web Search
+
+**Goal**: Server-side, privacy-respecting web search and page extraction
+
+**Deliverables**:
+
+- LLM-callable server-side search with cached results
+- Full-page readable-text extraction, robots/domain policies, and SSRF protections
+- Canonical tool transcript records without historical prompt replay
+
+**Quality gates**: Search/fetch behavior, privacy, budget, deletion races, and failure handling verified
+
+**Invariants**: Existing generation, tool, and security invariants
+
+---
+
+### Phase 17: Kiwix Offline Library
+
+**Goal**: Grounded offline ZIM archive search through `kiwix-serve`
+
+**Deliverables**:
+
+- Archive discovery and health-checked Kiwix connection
+- Sequential LLM-callable search with full article injection and citations
+- Canonical tool transcript records without historical prompt replay
+
+**Quality gates**: Offline search, grounding, archive toggles, budgets, and deletion races verified
+
+**Invariants**: Existing generation, tool, and security invariants
 
 ---
 
@@ -740,9 +789,15 @@ Phase 12 (Security)
 Phase 13 (Testing)
     ↓
 Phase 14 (Polish)
+    ↓
+Phase 15 (File Preview)
+    ↓
+Phase 16 (Web Search)
+    ↓
+Phase 17 (Kiwix)
 ```
 
-**Critical path**: Phases 1-6 must be sequential. Phases 7-11 can overlap slightly (UI work can start once the API is stable).
+**Critical path**: follow the authoritative 17-prompt order; any overlap must preserve registered dependencies and phase gates.
 
 ---
 
@@ -773,7 +828,7 @@ Phase 14 (Polish)
 ### Mitigation Strategies
 
 - **Incremental delivery**: Each phase produces working software
-- **Invariant-driven**: 28 invariants ensure correctness
+- **Invariant-driven**: 31 invariants ensure correctness
 - **Test-first**: Tests written alongside code, not after
 - **Quality gates**: No phase advances until all gates pass
 
@@ -790,14 +845,14 @@ Each phase is complete when:
 - [ ] All invariants covered by tests
 - [ ] Documentation updated (README, ARCHITECTURE)
 - [ ] Phase report delivered
-- [ ] Git tag created
+- [ ] Local phase branch and commits created (tags only when explicitly requested)
 
 ### Project Completion Criteria
 
 The project is complete when:
 
-- [ ] All 14 phases complete
-- [ ] All 28 invariants proven by tests
+- [ ] All 17 phases complete
+- [ ] All 31 invariants proven by tests
 - [ ] 10 consecutive full test suite runs pass
 - [ ] Clean-checkout proof succeeds
 - [ ] Security audit passes
@@ -836,7 +891,7 @@ For each phase:
 
 1. **Fresh session**: Start a new Vibe Code session
 2. **Branch**: Create `phase-N` branch
-3. **Plan mode**: Read docs, inspect repo, produce plan, wait for approval
+3. **Plan mode**: Read docs, inspect repo, produce a brief plan, then proceed and document routine decisions autonomously
 4. **Implement**: Small commits, follow the phase prompt
 5. **Verify**: Run all quality gates
 6. **Document**: Update ARCHITECTURE.md and README.md

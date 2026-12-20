@@ -82,9 +82,9 @@ Final visual polish (Phase 14), mobile layout (Phase 10), uploads UI (Phase 11),
 
 ## Acceptance
 
-All gates, including E2E and visual regression, pass. `ARCHITECTURE.md` notes the rendering pipeline, focus management, and INV-22, INV-30. `docs/components/` is populated.
+All gates, including E2E and visual regression, pass. `ARCHITECTURE.md` notes the rendering pipeline, focus management, reduced motion, and INV-22, INV-30, and INV-31. `docs/components/` is populated.
 
 Commit: `feat(phase-7): core chat interface and conversation navigation`
-Tag: `phase-7`
+Tag: only when explicitly requested by the owner; otherwise leave the local phase branch untagged
 
 Deliver the phase report and **STOP**.

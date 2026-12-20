@@ -57,6 +57,6 @@ Admin UI and admin provider routes (Phase 9), non-OpenAI-compatible provider kin
 All gates pass. `ARCHITECTURE.md` is updated (provider model, cache policy, SSRF policy, INV-18/19). `README.md` explains `providers.json` and that it holds secrets.
 
 Commit: `feat(phase-5): multi-provider model discovery and validation`
-Tag: `phase-5`
+Tag: only when explicitly requested by the owner; otherwise leave the local phase branch untagged
 
 Deliver the phase report and **STOP**.

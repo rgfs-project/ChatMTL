@@ -10,16 +10,16 @@ ChatDS is a self-hosted, multi-user chat application with canonical Markdown sto
 
 ## Critical Rules
 
-1. **Read `.Phases/00-contracts.md` first** — It is the authoritative spec. If this file, `VIBE.md`, and a phase prompt disagree, **stop and report the conflict**. Do not resolve silently.
+1. **Read `.Phases/00-contracts.md` first** — It is the authoritative spec. If documents disagree, apply Contracts where possible; otherwise choose the most conservative option consistent with the guiding principles and document the decision and rationale in the affected spec and phase report. Never resolve a conflict silently.
 
 2. **Follow the phase workflow** (contracts §10):
    - Start a fresh session for each phase
    - Work on a branch named `phase-N`
-   - Start in plan mode: read docs, inspect repo, produce a plan, wait for approval
+   - Start in plan mode: read docs, inspect repo, produce a brief plan, then proceed; make routine decisions autonomously
    - Implement in small commits
    - Run all quality gates: `format:check`, `lint`, `typecheck`, `test`, `build`, `verify` (and `e2e` from Phase 6)
    - Update `ARCHITECTURE.md` and `README.md`
-   - Create the `phase-N` tag only after all gates pass
+   - Create a `phase-N` tag only after all gates pass and only when explicitly requested
    - Never push. Never merge.
    - Finish with the phase report, then STOP
 

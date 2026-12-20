@@ -44,6 +44,6 @@ New features. Bug fixes needed to pass the tests are in scope and each is listed
 All tests pass; CI is green; every invariant is proven covered; the clean checkout and full E2E flow succeed; 10 consecutive runs are green. No race, duplication, stale-state, auth-leak, or persistence-loss defect remains without a documented exception.
 
 Commit: `test(phase-13): invariant audit, e2e coverage, clean-checkout proof`
-Tag: `phase-13`
+Tag: only when explicitly requested by the owner; otherwise leave the local phase branch untagged
 
 Deliver the phase report and **STOP**.

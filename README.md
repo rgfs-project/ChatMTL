@@ -2,7 +2,7 @@
 
 A self-hosted chat application with canonical Markdown storage, a server-owned llama.cpp provider, and a privacy-first, single-process architecture. Multi-user and multi-provider boundaries are planned for Phases 4 and 5.
 
-> **Status**: Phases 1–3 are implemented locally — foundation, the server-owned llama.cpp provider, and persistent canonical Markdown conversations with a derived index, atomic writes, process-local generation acceptance, and a minimal conversation UI. Phases 4–17 remain planned; Phase 6 durable checkpoints/WAL/replay/recovery are not implemented. Independent review and any `phase-3` tag decision are coordinated by the parent. See [Development Phases](#development-phases).
+> **Status**: Phases 1–3 are implemented locally — foundation, the server-owned llama.cpp provider, and persistent canonical Markdown conversations with a derived index, atomic writes, process-local generation acceptance, and a minimal conversation UI. Phases 4–17 remain planned; Phase 6 durable checkpoints/WAL/replay/recovery are not implemented. Specification revision 11 decisions are incorporated; phase branches remain local and untagged unless explicitly requested. See [Development Phases](#development-phases).
 
 ## Overview
 
@@ -150,21 +150,21 @@ return `PROVIDER_UNAVAILABLE`. `LOCAL_USER_ID` defaults to the fixed UUID in
 One module (`server/src/config.ts`) validates the environment once at boot and
 fails fast with a clear message. Supported variables (see `.env.example`):
 
-| Variable                 | Default                      | Meaning                                                                                                                             |
-| ------------------------ | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `PORT`                   | `3000`                       | HTTP port (`0` = ephemeral, used by `verify`)                                                                                       |
-| `DATA_DIR`               | `./data`                     | Persistent boundary for canonical Markdown, sidecars, deletion marks, and the derived index                                         |
-| `LOCAL_USER_ID`          | fixed UUID in `.env.example` | Only Phase 3 user-directory identity; validated as a canonical lowercase UUID at boot                                               |
-| `NODE_ENV`               | `development`                | `development` \| `test` \| `production`                                                                                             |
-| `LOG_LEVEL`              | `info`                       | `debug` \| `info` \| `warn` \| `error`                                                                                              |
-| `LLAMA_BASE_URL`         | unset                        | llama.cpp server root; enables the server-side provider                                                                             |
-| `LLAMA_API_KEY`          | unset                        | Optional bearer credential, used only by the server                                                                                 |
-| `PROVIDER_TIMEOUT_MS`    | `120000`                     | Upstream and generation deadline (max `2147483647`)                                                                                 |
-| `DEFAULT_CONTEXT_TOKENS` | `4096`                       | Required UNVERIFIED-provider fallback for exact initial prompt budgeting                                                            |
-| `MAX_OUTPUT_TOKENS`      | `2048`                       | `max_tokens` sent on each chat completion                                                                                           |
-| `GENERATION_TTL_MS`      | `3600000`                    | Terminal-only in-memory housekeeping retention (max `2147483647`; Phase 6 `GENERATION_RETENTION_MS` naming stop remains unresolved) |
-| `GENERATION_CAP`         | `100`                        | Maximum accepted records plus reversible reservations; full submissions return 409 without eviction                                 |
-| `SSE_HEARTBEAT_MS`       | `15000`                      | Heartbeat interval, capped at the contract maximum                                                                                  |
+| Variable                 | Default                      | Meaning                                                                                             |
+| ------------------------ | ---------------------------- | --------------------------------------------------------------------------------------------------- |
+| `PORT`                   | `3000`                       | HTTP port (`0` = ephemeral, used by `verify`)                                                       |
+| `DATA_DIR`               | `./data`                     | Persistent boundary for canonical Markdown, sidecars, deletion marks, and the derived index         |
+| `LOCAL_USER_ID`          | fixed UUID in `.env.example` | Only Phase 3 user-directory identity; validated as a canonical lowercase UUID at boot               |
+| `NODE_ENV`               | `development`                | `development` \| `test` \| `production`                                                             |
+| `LOG_LEVEL`              | `info`                       | `debug` \| `info` \| `warn` \| `error`                                                              |
+| `LLAMA_BASE_URL`         | unset                        | llama.cpp server root; enables the server-side provider                                             |
+| `LLAMA_API_KEY`          | unset                        | Optional bearer credential, used only by the server                                                 |
+| `PROVIDER_TIMEOUT_MS`    | `120000`                     | Upstream and generation deadline (max `2147483647`)                                                 |
+| `DEFAULT_CONTEXT_TOKENS` | `4096`                       | Required UNVERIFIED-provider fallback for exact initial prompt budgeting                            |
+| `MAX_OUTPUT_TOKENS`      | `2048`                       | `max_tokens` sent on each chat completion                                                           |
+| `GENERATION_TTL_MS`      | `3600000`                    | Terminal-only housekeeping retention (max `2147483647`; canonical Phase 2/6 setting)                |
+| `GENERATION_CAP`         | `100`                        | Maximum accepted records plus reversible reservations; full submissions return 409 without eviction |
+| `SSE_HEARTBEAT_MS`       | `15000`                      | Heartbeat interval, capped at the contract maximum                                                  |
 
 The server binds to loopback (`127.0.0.1`) only — ChatDS is local-first and
 single-process.
@@ -400,8 +400,7 @@ sidecars must be preserved.
   present content disables every tool and remains unchanged for diagnosis.
   Phase 3 defines canonical tool blocks and sidecar read/delete rules only; it
   has no live tool execution or settings-write API.
-- Registered owner stops, including `GENERATION_TTL_MS` versus
-  `GENERATION_RETENTION_MS`, remain unresolved. Live llama.cpp behavior remains
+- Registered specification decisions, including canonical `GENERATION_TTL_MS` and INV-30/31 registration, are recorded in `ARCHITECTURE.md`. Live llama.cpp behavior remains
   **UNVERIFIED**; no live-provider or request-counting capability is claimed.
 
 ## Documentation

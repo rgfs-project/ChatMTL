@@ -155,7 +155,7 @@ From docs and issue discussions:
 
 ---
 
-## 7. Auto Compaction (Related Finding)
+## 7. Auto Compaction (historical; outside the authoritative 17-phase inventory)
 
 Unsloth Studio has **auto compaction** — when a chat fills its context window:
 
@@ -163,7 +163,7 @@ Unsloth Studio has **auto compaction** — when a chat fills its context window:
 - The model can still look them up when needed
 - This is a "rolling context window" approach
 
-This is directly relevant to our Phase 19 (Auto Compaction) planning.
+This is historical research only. Auto compaction and a separate Phase 19 are outside the authoritative 17-phase goal.
 
 ---
 
@@ -248,7 +248,7 @@ From GitHub issues #16664, #12638, #5806:
 
 ## 10. Recommendations for Our Implementation
 
-Based on these findings, our Phase 18 (Web Browsing & Search) should:
+Based on these findings, our Phase 16 (Web Search) should (references to a separate Phase 18 are historical and add no implementation phase):
 
 1. **Pluggable search backends** — Don't hardcode to one library. Support SearXNG (self-hosted), ddgs-style scraping, and API-based providers (Brave, Tavily) as configurable backends.
 

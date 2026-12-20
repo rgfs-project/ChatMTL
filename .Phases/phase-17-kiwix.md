@@ -70,6 +70,6 @@ Offline knowledge base search via `kiwix-serve`. The LLM can search Wikipedia, d
 All gates pass. `ARCHITECTURE.md` updated with kiwix integration. `README.md` documents setup.
 
 Commit: `feat(phase-17): kiwix offline library search`
-Tag: `phase-17`
+Tag: only when explicitly requested by the owner; otherwise leave the local phase branch untagged
 
 Deliver the phase report and **STOP**.

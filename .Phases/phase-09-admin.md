@@ -54,6 +54,6 @@ Billing, analytics, bulk operations.
 All gates pass. `ARCHITECTURE.md` is updated (admin model, audit format, INV-24 to INV-26).
 
 Commit: `feat(phase-9): admin dashboard with server-enforced authorization`
-Tag: `phase-9`
+Tag: only when explicitly requested by the owner; otherwise leave the local phase branch untagged
 
 Deliver the phase report and **STOP**.

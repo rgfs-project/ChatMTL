@@ -35,6 +35,6 @@ Full Phase 13 suite; automated accessibility scans (axe via Playwright) on every
 All gates pass. Unresolved accessibility findings are listed explicitly, with no blocking issue hidden behind polish.
 
 Commit: `style(phase-14): visual language, typography, accessibility, focus states`
-Tag: `phase-14`
+Tag: only when explicitly requested by the owner; otherwise leave the local phase branch untagged
 
 Deliver the phase report and **STOP**.
