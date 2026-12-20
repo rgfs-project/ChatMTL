@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
 
-import { ConfigError, DEFAULT_LOCAL_USER_ID, loadConfig, resolveLocalUserId } from './config';
+import {
+  AUTH_DEFAULTS,
+  ConfigError,
+  DEFAULT_LOCAL_USER_ID,
+  loadConfig,
+  resolveAuthSettings,
+  resolveLocalUserId,
+} from './config';
 
 describe('loadConfig', () => {
   it('applies safe defaults when no variables are set', () => {
@@ -69,7 +76,7 @@ describe('loadConfig', () => {
     expect(config.PORT).toBe(3001);
   });
 
-  it('INV-14: uses the fixed local identity only when configuration omits it', () => {
+  it('INV-14: uses the fixed local identity only for explicit legacy adoption', () => {
     expect(resolveLocalUserId(loadConfig({}))).toBe(DEFAULT_LOCAL_USER_ID);
     const configured = '11111111-1111-1111-1111-111111111111';
     expect(resolveLocalUserId(loadConfig({ LOCAL_USER_ID: configured }))).toBe(configured);
@@ -81,4 +88,37 @@ describe('loadConfig', () => {
       expect(() => loadConfig({ LOCAL_USER_ID: value })).toThrow(/LOCAL_USER_ID/);
     },
   );
+
+  it('INV-29: defaults to closed registration and bounded session lifetimes', () => {
+    expect(resolveAuthSettings(loadConfig({}))).toEqual({
+      registrationMode: AUTH_DEFAULTS.registrationMode,
+      sessionAbsoluteTtlMs: AUTH_DEFAULTS.sessionAbsoluteTtlMs,
+      sessionIdleTtlMs: AUTH_DEFAULTS.sessionIdleTtlMs,
+      secureCookie: false,
+    });
+    expect(
+      resolveAuthSettings(
+        loadConfig({
+          NODE_ENV: 'production',
+          REGISTRATION_MODE: 'open',
+          SESSION_ABSOLUTE_TTL: '1000',
+          SESSION_IDLE_TTL: '500',
+        }),
+      ),
+    ).toEqual({
+      registrationMode: 'open',
+      sessionAbsoluteTtlMs: 1000,
+      sessionIdleTtlMs: 500,
+      secureCookie: true,
+    });
+  });
+
+  it.each(['0', '-1', '1.5', '2147483648'])('rejects invalid session TTL %s', (value) => {
+    expect(() => loadConfig({ SESSION_ABSOLUTE_TTL: value })).toThrow(ConfigError);
+    expect(() => loadConfig({ SESSION_IDLE_TTL: value })).toThrow(ConfigError);
+  });
+
+  it('rejects an unknown registration mode', () => {
+    expect(() => loadConfig({ REGISTRATION_MODE: 'invite' })).toThrow(/REGISTRATION_MODE/);
+  });
 });

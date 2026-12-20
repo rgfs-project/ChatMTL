@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { lstat, open, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 
-import { StoragePaths } from './paths';
+import type { DataPaths } from './paths';
 
 export interface AtomicWriteOptions {
   /** Test/fault-injection hook run after the temp file is fsynced, before rename. */
@@ -38,7 +38,7 @@ export async function fsyncDirectory(directory: string): Promise<void> {
  * untouched; the temp is intentionally left for the startup non-evidence sweep.
  */
 export async function atomicWriteFile(
-  paths: StoragePaths,
+  paths: DataPaths,
   target: string,
   contents: string | Uint8Array,
   options: AtomicWriteOptions = {},
@@ -65,7 +65,7 @@ export async function atomicWriteFile(
 
 /** Rename a canonical file to its deletion mark without replacing a mark. */
 export async function atomicRenameNoReplace(
-  paths: StoragePaths,
+  paths: DataPaths,
   source: string,
   target: string,
 ): Promise<void> {
@@ -86,7 +86,7 @@ export async function atomicRenameNoReplace(
 
 /** Remove one validated file and durable-parent sync; ENOENT is optional. */
 export async function removeFile(
-  paths: StoragePaths,
+  paths: DataPaths,
   target: string,
   missingOk = true,
 ): Promise<void> {

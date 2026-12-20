@@ -77,6 +77,30 @@ export class AppError extends Error {
     );
   }
 
+  static unauthenticated(message = 'Authentication required'): AppError {
+    return new AppError(401, ErrorCode.UNAUTHENTICATED, message);
+  }
+
+  static forbidden(message = 'Forbidden'): AppError {
+    return new AppError(403, ErrorCode.FORBIDDEN, message);
+  }
+
+  static csrfInvalid(message = 'CSRF validation failed'): AppError {
+    return new AppError(403, ErrorCode.CSRF_INVALID, message);
+  }
+
+  static conflict(message = 'Resource conflict'): AppError {
+    return new AppError(409, ErrorCode.CONFLICT, message);
+  }
+
+  static registrationClosed(): AppError {
+    return new AppError(403, ErrorCode.REGISTRATION_CLOSED, 'Registration is closed');
+  }
+
+  static rateLimited(): AppError {
+    return new AppError(429, ErrorCode.RATE_LIMITED, 'Too many authentication attempts');
+  }
+
   static internal(message = 'Internal server error', details?: Record<string, unknown>): AppError {
     return new AppError(500, ErrorCode.INTERNAL, message, details);
   }

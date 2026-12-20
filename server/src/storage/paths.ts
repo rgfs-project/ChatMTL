@@ -17,24 +17,19 @@ export function assertCanonicalUuid(value: unknown, label = 'id'): asserts value
 }
 
 /**
- * The only module that constructs persistent paths.  Request handlers pass
- * validated UUIDs here; no route ever supplies a filename or directory
- * fragment.  The optional two-argument forms are useful for internal
- * multi-user tests, while the one-argument form always uses LOCAL_USER_ID.
+ * Root and system paths. All persistent path construction remains centralized
+ * in this module; callers supply only validated UUIDs, fixed filenames, or a
+ * validated SHA-256 hex digest.
  */
-export class StoragePaths {
+export class DataPaths {
   readonly dataDir: string;
-  readonly localUserId: string;
 
-  constructor(dataDir: string, localUserId: string) {
+  constructor(dataDir: string) {
     if (typeof dataDir !== 'string' || dataDir.length === 0) {
       throw new PathValidationError('DATA_DIR must not be empty');
     }
-    assertCanonicalUuid(localUserId, 'LOCAL_USER_ID');
     this.dataDir = path.resolve(dataDir);
-    this.localUserId = localUserId;
     this.assertInside(this.dataDir);
-    this.assertInside(this.userDirectory(localUserId));
   }
 
   assertInside(candidate: string): string {
@@ -46,21 +41,76 @@ export class StoragePaths {
     return resolved;
   }
 
-  userDirectory(userId: string = this.localUserId): string {
+  userDirectory(userId: string): string {
     assertCanonicalUuid(userId, 'user id');
     return this.assertInside(path.join(this.dataDir, userId));
   }
 
-  chatsDirectory(userId: string = this.localUserId): string {
+  userAccountPath(userId: string): string {
+    return this.assertInside(path.join(this.userDirectory(userId), 'user.json'));
+  }
+
+  chatsDirectory(userId: string): string {
     return this.assertInside(path.join(this.userDirectory(userId), 'chats'));
   }
 
-  indexDirectory(userId: string = this.localUserId): string {
+  indexDirectory(userId: string): string {
     return this.assertInside(path.join(this.userDirectory(userId), 'index'));
   }
 
   systemDirectory(): string {
     return this.assertInside(path.join(this.dataDir, '_system'));
+  }
+
+  usersIndexPath(): string {
+    return this.assertInside(path.join(this.systemDirectory(), 'users.index.json'));
+  }
+
+  sessionsDirectory(): string {
+    return this.assertInside(path.join(this.systemDirectory(), 'sessions'));
+  }
+
+  sessionPath(tokenHash: string): string {
+    if (!/^[0-9a-f]{64}$/.test(tokenHash)) {
+      throw new PathValidationError('Session token hash must be lowercase SHA-256 hex');
+    }
+    return this.assertInside(path.join(this.sessionsDirectory(), `${tokenHash}.json`));
+  }
+
+  tempPathFor(target: string, randomId: string): string {
+    const safeTarget = this.assertInside(target);
+    assertCanonicalUuid(randomId, 'temporary id');
+    return this.assertInside(
+      path.join(path.dirname(safeTarget), `.${path.basename(safeTarget)}.${randomId}.tmp`),
+    );
+  }
+}
+
+/**
+ * Per-user conversation paths retained for the Phase 3 storage engine. The
+ * production multi-user façade constructs one engine per explicit session
+ * userId; it never constructs this class from request input or LOCAL_USER_ID.
+ */
+export class StoragePaths extends DataPaths {
+  readonly localUserId: string;
+
+  constructor(dataDir: string, localUserId: string) {
+    super(dataDir);
+    assertCanonicalUuid(localUserId, 'LOCAL_USER_ID');
+    this.localUserId = localUserId;
+    this.assertInside(this.userDirectory(localUserId));
+  }
+
+  override userDirectory(userId: string = this.localUserId): string {
+    return super.userDirectory(userId);
+  }
+
+  override chatsDirectory(userId: string = this.localUserId): string {
+    return super.chatsDirectory(userId);
+  }
+
+  override indexDirectory(userId: string = this.localUserId): string {
+    return super.indexDirectory(userId);
   }
 
   conversationPath(conversationId: string): string;
@@ -123,14 +173,6 @@ export class StoragePaths {
   dirtyMarkerPath(userId: string = this.localUserId): string {
     assertCanonicalUuid(userId, 'user id');
     return this.assertInside(path.join(this.indexDirectory(userId), 'chats.dirty'));
-  }
-
-  tempPathFor(target: string, randomId: string): string {
-    const safeTarget = this.assertInside(target);
-    assertCanonicalUuid(randomId, 'temporary id');
-    return this.assertInside(
-      path.join(path.dirname(safeTarget), `.${path.basename(safeTarget)}.${randomId}.tmp`),
-    );
   }
 
   lockKey(conversationId: string, userId: string = this.localUserId): string {

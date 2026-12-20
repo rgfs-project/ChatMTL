@@ -3,10 +3,13 @@ import { describe, expect, it } from 'vitest';
 import { createErrorBody, ErrorCode } from './errors';
 
 describe('ErrorCode', () => {
-  it('exposes exactly the Phase 1 through Phase 3 error codes', () => {
+  it('exposes exactly the Phase 1 through Phase 4 error codes', () => {
     expect(Object.values(ErrorCode).sort()).toEqual([
+      'CONFLICT',
       'CONTEXT_TOO_LARGE',
       'CONVERSATION_MALFORMED',
+      'CSRF_INVALID',
+      'FORBIDDEN',
       'GENERATION_CAPACITY',
       'GENERATION_IN_PROGRESS',
       'GENERATION_NOT_FOUND',
@@ -17,6 +20,9 @@ describe('ErrorCode', () => {
       'PROVIDER_ERROR',
       'PROVIDER_TIMEOUT',
       'PROVIDER_UNAVAILABLE',
+      'RATE_LIMITED',
+      'REGISTRATION_CLOSED',
+      'UNAUTHENTICATED',
       'VALIDATION',
     ]);
   });

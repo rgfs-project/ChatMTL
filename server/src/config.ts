@@ -20,6 +20,12 @@ export const GENERATION_DEFAULTS = {
   heartbeatMs: 15_000,
 } as const;
 
+export const AUTH_DEFAULTS = {
+  registrationMode: 'closed',
+  sessionAbsoluteTtlMs: 604_800_000,
+  sessionIdleTtlMs: 86_400_000,
+} as const;
+
 function validBaseUrl(value: string): boolean {
   if (value.trim() !== value) return false;
   try {
@@ -75,6 +81,9 @@ const EnvSchema = z.object({
   GENERATION_TTL_MS: optionalRetentionMs.optional(),
   GENERATION_CAP: optionalPositiveInt.optional(),
   SSE_HEARTBEAT_MS: optionalPositiveInt.max(15_000).optional(),
+  REGISTRATION_MODE: z.enum(['closed', 'open']).optional(),
+  SESSION_ABSOLUTE_TTL: optionalTimerMs.optional(),
+  SESSION_IDLE_TTL: optionalTimerMs.optional(),
 });
 
 export type AppConfig = z.infer<typeof EnvSchema>;
@@ -91,6 +100,13 @@ export interface GenerationSettings {
   retentionMs: number;
   cap: number;
   heartbeatMs: number;
+}
+
+export interface AuthSettings {
+  registrationMode: 'closed' | 'open';
+  sessionAbsoluteTtlMs: number;
+  sessionIdleTtlMs: number;
+  secureCookie: boolean;
 }
 
 export class ConfigError extends Error {
@@ -163,7 +179,16 @@ export function resolveGenerationSettings(config: AppConfig): GenerationSettings
   };
 }
 
-/** Phase 3 identity is configuration-only, never request-derived (INV-14). */
+export function resolveAuthSettings(config: AppConfig): AuthSettings {
+  return {
+    registrationMode: config.REGISTRATION_MODE ?? AUTH_DEFAULTS.registrationMode,
+    sessionAbsoluteTtlMs: config.SESSION_ABSOLUTE_TTL ?? AUTH_DEFAULTS.sessionAbsoluteTtlMs,
+    sessionIdleTtlMs: config.SESSION_IDLE_TTL ?? AUTH_DEFAULTS.sessionIdleTtlMs,
+    secureCookie: config.NODE_ENV === 'production',
+  };
+}
+
+/** Only the explicit Phase 3 adoption CLI uses this legacy directory id. */
 export function resolveLocalUserId(config: AppConfig): string {
   return config.LOCAL_USER_ID ?? DEFAULT_LOCAL_USER_ID;
 }
