@@ -187,7 +187,13 @@ States: `pending → streaming → (completed | cancelled | failed | timed_out)`
   are rejected. A separate stream-operation epoch (`streamOperationRef`) is
   incremented on every connect/cancel/unmount and aborts any in-flight
   fatal-verification GET, so a stale verification cannot overwrite newer
-  snapshots (including resurrecting STREAMING after CANCELLED).
+  snapshots (including resurrecting STREAMING after CANCELLED). Cancel
+  re-fences the epoch and aborts verification again immediately before
+  applying a successful cancellation (the current source can emit CLOSED and
+  start a new GET while the Cancel POST is in flight), and every terminal
+  snapshot apply fences older work first. A Cancel 404 reuses the same
+  missing-generation cleanup as a fatal-GET 404: active id, snapshot, stored
+  id, and running/guard state are cleared with coherent copy.
 - SSE errors are split by `EventSource.readyState`: `CONNECTING` is transient
   (the browser reconnects itself; observation only, never cancel) and `CLOSED`
   is fatal — the record is verified with `GET /:id`; a 404 forgets the stored
@@ -267,10 +273,20 @@ See contracts §6 and Phase 4 prompt.
   chunk/`[DONE]`) yield **UNVERIFIED**, never guessed "verified" notes;
   stream behavior rows are verified only for cleanly completed streams, JSON
   probes require a successfully read payload, and request deadlines stay
-  active through body consumption. Every discovered model is exercised when
-  multiple exist and the principal rows aggregate every model's
+  active through body consumption. Mirroring the provider, the probe stops
+  consumption and cancels its reader immediately after the terminal chunk —
+  including when later lines share the same network buffer — so a held-open
+  response cannot turn an observed finish into a timeout. HTTP error
+  responses keep every principal streaming row **UNVERIFIED** (single-model
+  and multi-model alike) and are recorded in a separate explicit
+  verified-negative register row. At most four discovered models are probed
+  under one aggregate phase deadline (bounding sequential work and retained
+  results); the principal rows aggregate every probed model's
   chunk/finish/usage/reasoning evidence rather than collapsing to the first
-  model; partial models do not count as exercised; anything unobserved stays
+  model, aggregate finish requires affirmative `finish_reason` evidence from
+  every probed model, partial models do not count as exercised, and unprobed
+  models are named in the notes and force every aggregate row **UNVERIFIED** —
+  never silently omitted. Anything unobserved stays
   **UNVERIFIED**. All upstream-derived note fields (including `finish_reason`)
   are sanitized (control characters removed, length bounded, HTML entities
   and Markdown/table metacharacters escaped); distinct finish reasons, listed
@@ -504,6 +520,36 @@ Phase reports are delivered at the end of each phase and stored in the git histo
 - **Provider categories/coverage**: `/v1/models` body-stall timeouts map to
   `PROVIDER_TIMEOUT`; metadata-before-terminal, `[DONE]`-without-finish, and
   post-terminal-metadata branches are tested.
+
+### Phase 2 third-review addendum (cancellation and probe aggregation races)
+
+- **Cancel vs verification race**: the stream-operation epoch is advanced and
+  fatal verification aborted again immediately before a successful Cancel is
+  applied, and every terminal snapshot apply fences older work first. The
+  reverse-order regression (`Cancel → CLOSED → Cancel resolves → old GET
+resolves`) is tested, not only `CLOSED → Cancel`.
+- **Cancel-404 cleanup**: a Cancel 404 for an evicted/missing record reuses
+  the fatal-GET 404 missing-generation cleanup (active id, snapshot, stored
+  id, and running/guard state cleared with coherent copy); an evicted-record
+  Cancel-404 regression is tested.
+- **Probe HTTP errors**: a non-OK stream response keeps every principal
+  streaming row **UNVERIFIED** (single-model and multi-model alike) and is
+  recorded in a separate explicit verified-negative register row; raw upstream
+  bodies never reach the notes. A single-model HTTP-500 regression is tested.
+- **Probe terminal stop**: the probe stops consumption and cancels the reader
+  immediately after the terminal chunk — including when later lines share the
+  same network buffer — so a held-open response cannot turn an observed finish
+  into a timeout; held-open-after-finish and shared-buffer late-line
+  regressions are tested.
+- **Aggregate finish evidence**: multi-model finish rows are verified only
+  with affirmative `finish_reason` evidence from every probed model; two clean
+  `[DONE]` streams with no `finish_reason` keep the aggregate row
+  **UNVERIFIED** (regression tested).
+- **Aggregate probe bounds**: at most four models are probed under one
+  aggregate phase deadline (`max(2×timeout, 500 ms)`), bounding sequential
+  work and retained results; overflow models are named in the notes and force
+  every aggregate row **UNVERIFIED**. Many-model stalling and model-cap tests
+  prove bounded time and truthful overflow reporting.
 
 ### Specification discrepancies (left for specification owners)
 

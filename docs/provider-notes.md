@@ -20,6 +20,7 @@
 | Oversized-prompt error response                   | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made |
 | Multi-model discovery                             | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made |
 | Multi-model/router behavior                       | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made |
+| Streaming endpoint error responses                | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made |
 
 ## Deterministic mock fixture (verified test double only)
 
