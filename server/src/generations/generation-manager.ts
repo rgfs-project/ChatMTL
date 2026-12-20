@@ -14,6 +14,7 @@ import {
   type ModelInfo,
 } from '@shared/generation';
 
+import { MAX_TIMER_MS } from '../config';
 import { AppError } from '../errors/app-error';
 import type { Logger } from '../logger';
 import {
@@ -108,12 +109,14 @@ export class GenerationManager {
     if (
       !Number.isInteger(this.timeoutMs) ||
       this.timeoutMs <= 0 ||
+      this.timeoutMs > MAX_TIMER_MS ||
       !Number.isInteger(this.maxOutputTokens) ||
       this.maxOutputTokens <= 0 ||
       !Number.isInteger(this.defaultContextTokens) ||
       this.defaultContextTokens <= 0 ||
       !Number.isInteger(this.retentionMs) ||
       this.retentionMs < 0 ||
+      this.retentionMs > MAX_TIMER_MS ||
       !Number.isInteger(this.cap) ||
       this.cap <= 0
     ) {
@@ -455,9 +458,9 @@ export class GenerationManager {
 
   /**
    * Bounds all retained records. Terminal records are evicted oldest-first;
-   * if every record is active, the oldest is cancelled through the same guard
-   * and then evicted rather than allowing unbounded memory growth. A newly
-   * inserted record is protected during its own insertion pass.
+   * active records are only cancelled (through the same guard) when every
+   * candidate is still active, rather than allowing unbounded memory growth.
+   * A newly inserted record is protected during its own insertion pass.
    */
   private enforceCap(protectedId?: string): void {
     if (this.enforcingCap) return;
@@ -467,13 +470,18 @@ export class GenerationManager {
         const ordered = [...this.records.values()].sort(
           (left, right) => left.createdAt - right.createdAt,
         );
-        const oldest = ordered.find((record) => record.id !== protectedId) ?? ordered[0];
-        if (oldest === undefined) break;
-        if (!isTerminalGenerationState(oldest.state)) {
-          this.transition(oldest, GenerationState.CANCELLED);
-          this.cancelProvider(oldest.id);
+        const candidates = ordered.filter((record) => record.id !== protectedId);
+        const pool = candidates.length > 0 ? candidates : ordered;
+        // Terminal-first: evict the oldest terminal record even when an
+        // older active record exists; cancel active work only when no
+        // terminal candidate remains.
+        const victim = pool.find((record) => isTerminalGenerationState(record.state)) ?? pool[0];
+        if (victim === undefined) break;
+        if (!isTerminalGenerationState(victim.state)) {
+          this.transition(victim, GenerationState.CANCELLED);
+          this.cancelProvider(victim.id);
         }
-        this.evict(oldest);
+        this.evict(victim);
       }
     } finally {
       this.enforcingCap = false;

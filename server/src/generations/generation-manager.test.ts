@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { ErrorCode } from '@shared/errors';
 import { GenerationState, type GenerationSseEvent, type ModelInfo } from '@shared/generation';
 
+import { MAX_TIMER_MS } from '../config';
 import { AppError } from '../errors/app-error';
 import { ProviderError } from '../providers/errors';
 import type { Provider, ProviderChatRequest, ProviderStreamCallbacks } from '../providers/types';
@@ -316,5 +317,45 @@ describe('GenerationManager', () => {
     );
     expect(manager.getSnapshot(second.created.generationId).state).toBe(GenerationState.STREAMING);
     expect(firstTerminal.events.filter((event) => event.event === 'terminal')).toHaveLength(1);
+  });
+
+  it('rejects timer limits above the Node setTimeout boundary', () => {
+    const provider = new ControlledProvider();
+    expect(() => new GenerationManager({ provider, timeoutMs: MAX_TIMER_MS + 1 })).toThrow(
+      TypeError,
+    );
+    expect(() => new GenerationManager({ provider, retentionMs: MAX_TIMER_MS + 1 })).toThrow(
+      TypeError,
+    );
+    manager = new GenerationManager({
+      provider,
+      timeoutMs: MAX_TIMER_MS,
+      retentionMs: MAX_TIMER_MS,
+    });
+    expect(manager.size).toBe(0);
+  });
+
+  it('evicts the oldest terminal record first and never cancels active work while one exists', async () => {
+    let now = 1_000;
+    const provider = new ControlledProvider();
+    const manager = makeManager(provider, { cap: 2, now: () => now++ });
+    const active = await startControlled(provider, manager, 'model-a');
+    const terminal = await startControlled(provider, manager, 'model-b');
+    const terminalObserved = terminalObserver(manager, terminal.created.generationId);
+    terminal.stream.completion.resolve();
+    await terminalObserved.terminal;
+
+    // Cap pressure with one active (oldest) and one terminal (newer) record:
+    // the terminal record is evicted; the active generation keeps running.
+    const incoming = await startControlled(provider, manager, 'model-a');
+    expect(manager.size).toBe(2);
+    expect(() => manager.getSnapshot(terminal.created.generationId)).toThrow(
+      expect.objectContaining({ code: ErrorCode.GENERATION_NOT_FOUND }),
+    );
+    expect(manager.getSnapshot(active.created.generationId).state).toBe(GenerationState.STREAMING);
+    expect(manager.getSnapshot(incoming.created.generationId).state).toBe(
+      GenerationState.STREAMING,
+    );
+    expect(provider.cancelCalls).toEqual([]);
   });
 });
