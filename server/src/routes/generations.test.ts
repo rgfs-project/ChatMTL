@@ -161,25 +161,22 @@ async function snapshot(
   return { response, body: (await response.json()) as TestJson };
 }
 
-async function readTerminal(reader: SseReader): Promise<EventRecord[]> {
-  const events: EventRecord[] = [];
-  while (true) {
-    const event = await reader.nextEvent();
-    if (event === null) return events;
-    events.push(event);
-    if (event.event === 'terminal') return events;
-  }
-}
-
 /**
  * Reads through EOF so duplicate-terminal counting covers the whole stream,
  * not just the prefix up to the first terminal event. Only valid once the
- * server has ended the response (it ends after the terminal event).
+ * server has ended the response (it ends after the terminal event). The
+ * overall watchdog bound means a heartbeat-only stream that never ends
+ * fails the test instead of looping indefinitely.
  */
-async function readToEof(reader: SseReader): Promise<EventRecord[]> {
+async function readToEof(reader: SseReader, overallMs = 10_000): Promise<EventRecord[]> {
   const events: EventRecord[] = [];
+  const deadline = Date.now() + overallMs;
   while (true) {
-    const event = await reader.nextEvent();
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new Error('readToEof watchdog: stream did not reach EOF within the overall deadline');
+    }
+    const event = await reader.nextEvent(Math.min(5_000, remaining));
     if (event === null) return events;
     events.push(event);
   }
@@ -189,9 +186,17 @@ function data(event: { data: string }): TestJson {
   return JSON.parse(event.data) as TestJson;
 }
 
-function controlledStream(gate: Deferred, first = 'Hello'): MockStreamHandler {
+function controlledStream(
+  gate: Deferred,
+  first = 'Hello',
+  initialGate?: Deferred,
+): MockStreamHandler {
   return async (_request, response) => {
     response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+    // When an initial gate is supplied, hold the first chunks until the test
+    // has observed the initial SSE snapshot, so event-order assertions never
+    // depend on whether the provider won the race against observer attach.
+    await initialGate?.promise;
     writeProviderData(response, chatChunk({ reasoning_content: 'reason ' }));
     writeProviderData(response, chatChunk({ content: first }));
     await gate.promise;
@@ -221,7 +226,8 @@ describe('generation HTTP/SSE routes', () => {
 
   it('INV-04: streams content/reasoning with SSE headers, ids, and a terminal snapshot', async () => {
     const gate = deferred();
-    const ctx = await startContext(controlledStream(gate));
+    const initialGate = deferred();
+    const ctx = await startContext(controlledStream(gate, 'Hello', initialGate));
     const created = await postGeneration(ctx.baseUrl);
     expect(created.response.status).toBe(202);
     expect(Object.keys(created.body).sort()).toEqual(['assistantMessageId', 'generationId']);
@@ -236,12 +242,15 @@ describe('generation HTTP/SSE routes', () => {
 
     const firstSnapshot = await reader.nextEvent();
     expect(firstSnapshot?.event).toBe('snapshot');
+    // The initial gate proves the snapshot preceded any provider chunk.
+    expect(data(firstSnapshot!).content).toBe('');
+    initialGate.resolve();
     const reasoning = await reader.nextEvent();
     const content = await reader.nextEvent();
     expect(reasoning?.event).toBe('reasoning');
     expect(content?.event).toBe('content');
     gate.resolve();
-    const rest = await readTerminal(reader);
+    const rest = await readToEof(reader);
     const events = [firstSnapshot, reasoning, content, ...rest].filter((event) => event !== null);
     const ids = events.map((event) => Number(event.id));
     expect(ids.every((id, index) => index === 0 || id > ids[index - 1]!)).toBe(true);
@@ -383,7 +392,7 @@ describe('generation HTTP/SSE routes', () => {
     const reader = await openSse(
       `${ctx.baseUrl}/api/generations/${created.body.generationId}/stream`,
     );
-    const events = await readTerminal(reader);
+    const events = await readToEof(reader);
     const terminal = events.find((event) => event.event === 'terminal');
     expect(terminal).toBeDefined();
     expect(data(terminal!).state).toBe(GenerationState.FAILED);
@@ -404,7 +413,7 @@ describe('generation HTTP/SSE routes', () => {
     const reader = await openSse(
       `${ctx.baseUrl}/api/generations/${created.body.generationId}/stream`,
     );
-    const events = await readTerminal(reader);
+    const events = await readToEof(reader);
     const final = await snapshot(ctx.baseUrl, created.body.generationId);
     const exposed = JSON.stringify({ events, final: final.body, created: created.body });
     expect(data(events.find((event) => event.event === 'terminal')!).state).toBe(
@@ -428,7 +437,7 @@ describe('generation HTTP/SSE routes', () => {
     const reader = await openSse(
       `${ctx.baseUrl}/api/generations/${created.body.generationId}/stream`,
     );
-    const events = await readTerminal(reader);
+    const events = await readToEof(reader);
     expect(events.filter((event) => event.event === 'terminal')).toHaveLength(1);
     expect(data(events.at(-1)!).state).toBe(GenerationState.TIMED_OUT);
     expect(ctx.provider.cancelCalls).toContain(created.body.generationId);
@@ -437,12 +446,16 @@ describe('generation HTTP/SSE routes', () => {
 
   it('INV-05: cancel is terminal and late provider completion cannot change it', async () => {
     const gate = deferred();
-    const ctx = await startContext(controlledStream(gate, 'partial'));
+    const initialGate = deferred();
+    const ctx = await startContext(controlledStream(gate, 'partial', initialGate));
     const created = await postGeneration(ctx.baseUrl);
     const reader = await openSse(
       `${ctx.baseUrl}/api/generations/${created.body.generationId}/stream`,
     );
-    await reader.nextEvent();
+    const firstSnapshot = await reader.nextEvent();
+    expect(firstSnapshot?.event).toBe('snapshot');
+    expect(data(firstSnapshot!).content).toBe('');
+    initialGate.resolve();
     await reader.nextEvent();
     await reader.nextEvent();
     const cancelResponse = await fetch(
@@ -452,7 +465,7 @@ describe('generation HTTP/SSE routes', () => {
     expect(cancelResponse.status).toBe(200);
     expect(((await cancelResponse.json()) as TestJson).state).toBe(GenerationState.CANCELLED);
     gate.resolve();
-    const events = await readTerminal(reader);
+    const events = await readToEof(reader);
     expect(events.filter((event) => event.event === 'terminal')).toHaveLength(1);
     const final = await snapshot(ctx.baseUrl, created.body.generationId);
     expect(final.body.state).toBe(GenerationState.CANCELLED);
@@ -513,12 +526,16 @@ describe('generation HTTP/SSE routes', () => {
 
   it('INV-06: SSE disconnect does not cancel; reconnect receives snapshot then live events', async () => {
     const gate = deferred();
-    const ctx = await startContext(controlledStream(gate), { heartbeatMs: 20 });
+    const initialGate = deferred();
+    const ctx = await startContext(controlledStream(gate, 'Hello', initialGate), {
+      heartbeatMs: 20,
+    });
     const created = await postGeneration(ctx.baseUrl);
     const first = await openSse(
       `${ctx.baseUrl}/api/generations/${created.body.generationId}/stream`,
     );
     expect((await first.nextEvent())?.event).toBe('snapshot');
+    initialGate.resolve();
     expect((await first.nextEvent())?.event).toBe('reasoning');
     expect((await first.nextEvent())?.event).toBe('content');
     const heartbeat = await first.next();
@@ -529,7 +546,7 @@ describe('generation HTTP/SSE routes', () => {
     const reconnected = await openSse(
       `${ctx.baseUrl}/api/generations/${created.body.generationId}/stream`,
     );
-    const events = await readTerminal(reconnected);
+    const events = await readToEof(reconnected);
     const initial = events[0];
     expect(initial?.event).toBe('snapshot');
     expect(data(initial!).content).toContain('Hello');

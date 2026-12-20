@@ -38,12 +38,16 @@ type EventRecord = Extract<SseRecord, { kind: 'event' }>;
 /**
  * Reads through EOF so duplicate-terminal counting covers the whole stream.
  * The server ends the SSE response after the terminal event, so EOF always
- * follows; an assertion failure here means the stream never terminated.
+ * follows. The overall watchdog bound means a heartbeat-only stream that
+ * never ends fails verification instead of looping indefinitely.
  */
-async function readToEof(reader: SseReader): Promise<EventRecord[]> {
+async function readToEof(reader: SseReader, overallMs = 10_000): Promise<EventRecord[]> {
   const events: EventRecord[] = [];
+  const deadline = Date.now() + overallMs;
   while (true) {
-    const event = await reader.nextEvent();
+    const remaining = deadline - Date.now();
+    assert.ok(remaining > 0, 'readToEof watchdog: stream did not reach EOF within the deadline');
+    const event = await reader.nextEvent(Math.min(5_000, remaining));
     if (event === null) return events;
     events.push(event);
   }
