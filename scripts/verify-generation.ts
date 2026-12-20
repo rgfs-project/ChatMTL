@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo, Socket } from 'node:net';
 
+import type { PublicUser } from '../shared/src/auth';
 import {
   GenerationState,
   isGenerationCreated,
@@ -10,8 +11,10 @@ import {
 } from '../shared/src/generation';
 import { createApp } from '../server/src/app';
 import { GenerationManager } from '../server/src/generations/generation-manager';
+import { SingleUserLegacyGenerationService } from '../server/src/generations/generation-service';
 import { createNullLogger } from '../server/src/logger';
 import { LlamaCppProvider } from '../server/src/providers/llama-cpp';
+import { createTestAuthMiddleware } from '../server/src/testing/auth';
 import {
   chatChunk,
   startMockProvider,
@@ -19,6 +22,15 @@ import {
   type MockStreamHandler,
 } from '../server/src/testing/mock-provider';
 import { openSse, type SseReader, type SseRecord } from '../server/src/testing/sse-client';
+
+const TEST_USER: PublicUser = {
+  id: '00000000-0000-0000-0000-000000000000',
+  username: 'verify-legacy',
+  role: 'user',
+  status: 'active',
+  createdAt: '2026-01-01T00:00:00.000Z',
+  updatedAt: '2026-01-01T00:00:00.000Z',
+};
 
 interface Deferred {
   promise: Promise<void>;
@@ -142,7 +154,11 @@ async function main(): Promise<void> {
       cap: 10,
       maxOutputTokens: 32,
     });
-    const app = createApp(createNullLogger(), { generationManager: manager, heartbeatMs: 25 });
+    const app = createApp(createNullLogger(), {
+      generationManager: new SingleUserLegacyGenerationService(manager, TEST_USER.id),
+      auth: createTestAuthMiddleware(TEST_USER),
+      heartbeatMs: 25,
+    });
     server = createServer(app);
     const listeningServer = server;
     listeningServer.on('connection', (socket) => {

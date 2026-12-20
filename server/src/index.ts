@@ -17,12 +17,11 @@ async function main(): Promise<void> {
   }
 
   const logger = createLogger({ level: config.LOG_LEVEL });
-  const { app, manager, ready } = createCompositionRoot(config, logger);
+  const { app, ready, close } = createCompositionRoot(config, logger);
   try {
     await ready;
   } catch (error) {
-    if ('closeAsync' in manager) await manager.closeAsync();
-    else manager.close();
+    await close();
     logger.error('startup recovery failed', { err: error });
     process.stderr.write('ChatDS failed to start: storage recovery failed\n');
     process.exitCode = 1;
@@ -43,10 +42,12 @@ async function main(): Promise<void> {
 
   const shutdown = createShutdownHandler({ server, logger });
   const handleSignal = (signal: string) => {
-    // Closing observation streams is not cancellation; explicit manager close
-    // is only for process shutdown, never for an SSE disconnect.
-    manager.close();
-    shutdown(signal);
+    // Observation cleanup is not cancellation; close is only for process shutdown.
+    void close()
+      .catch((error: unknown) => {
+        logger.error('shutdown cleanup failed', { err: error });
+      })
+      .finally(() => shutdown(signal));
   };
   process.on('SIGINT', () => handleSignal('SIGINT'));
   process.on('SIGTERM', () => handleSignal('SIGTERM'));

@@ -5,6 +5,7 @@ import type { AddressInfo, Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
+import { isSessionResponse, type PublicUser } from '../shared/src/auth';
 import {
   isConversationDetail,
   isConversationListResponse,
@@ -21,6 +22,9 @@ interface RunningRoot {
   server: Server;
   baseUrl: string;
   sockets: Set<Socket>;
+  user: PublicUser;
+  cookie: string;
+  csrfToken: string;
 }
 
 const running: RunningRoot[] = [];
@@ -28,41 +32,83 @@ const readers: SseReader[] = [];
 
 async function startRoot(config: AppConfig): Promise<RunningRoot> {
   const root = createCompositionRoot(config, createNullLogger());
-  await root.ready;
   const server = createServer(root.app);
   const sockets = new Set<Socket>();
   server.on('connection', (socket) => {
     sockets.add(socket);
     socket.on('close', () => sockets.delete(socket));
   });
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => resolve());
-  });
-  const address = server.address() as AddressInfo;
-  const value = { root, server, sockets, baseUrl: `http://127.0.0.1:${address.port}` };
-  running.push(value);
-  return value;
+  const cleanup = async () => {
+    await root.close();
+    const closed = server.listening
+      ? new Promise<void>((resolve) => server.close(() => resolve()))
+      : null;
+    for (const socket of [...sockets]) socket.destroy();
+    await closed;
+  };
+  try {
+    await root.ready;
+    const user =
+      (await root.users.listPublicUsers()).find((entry) => entry.username === 'persistence') ??
+      (await root.users.createUser({ username: 'persistence', password: 'verify-password' }));
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', () => resolve());
+    });
+    const address = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+    const login = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
+      body: JSON.stringify({ username: user.username, password: 'verify-password' }),
+    });
+    const session: unknown = await login.json();
+    assert.equal(login.status, 200);
+    assert.ok(isSessionResponse(session) && session.state === 'authenticated');
+    const setCookie = login.headers.get('set-cookie');
+    const cookie = setCookie?.split(';', 1)[0];
+    assert.ok(cookie !== undefined);
+    const value = {
+      root,
+      server,
+      sockets,
+      baseUrl,
+      user: session.user,
+      cookie,
+      csrfToken: session.csrfToken,
+    };
+    running.push(value);
+    return value;
+  } catch (error) {
+    await cleanup();
+    throw error;
+  }
 }
 
 async function stopRoot(value: RunningRoot): Promise<void> {
   const index = running.indexOf(value);
   if (index >= 0) running.splice(index, 1);
-  if ('closeAsync' in value.root.manager) await value.root.manager.closeAsync();
-  else value.root.manager.close();
+  await value.root.close();
   const closed = new Promise<void>((resolve) => value.server.close(() => resolve()));
   for (const socket of [...value.sockets]) socket.destroy();
   await closed;
 }
 
-async function request(baseUrl: string, route: string, init: RequestInit = {}) {
-  const response = await fetch(`${baseUrl}${route}`, init);
+async function request(current: RunningRoot, route: string, init: RequestInit = {}) {
+  const method = (init.method ?? 'GET').toUpperCase();
+  const headers = new Headers(init.headers);
+  headers.set('Accept', 'application/json');
+  headers.set('Cookie', current.cookie);
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+    headers.set('X-CSRF-Token', current.csrfToken);
+  }
+  const response = await fetch(`${current.baseUrl}${route}`, { ...init, headers });
   const text = await response.text();
   return { response, body: text.length === 0 ? null : (JSON.parse(text) as unknown) };
 }
 
-async function createConversation(baseUrl: string): Promise<string> {
-  const { response, body } = await request(baseUrl, '/api/conversations', {
+async function createConversation(current: RunningRoot): Promise<string> {
+  const { response, body } = await request(current, '/api/conversations', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: '{}',
@@ -72,8 +118,8 @@ async function createConversation(baseUrl: string): Promise<string> {
   return body.id;
 }
 
-async function generate(baseUrl: string, conversationId: string): Promise<void> {
-  const { response, body } = await request(baseUrl, '/api/generations', {
+async function generate(current: RunningRoot, conversationId: string): Promise<void> {
+  const { response, body } = await request(current, '/api/generations', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ conversationId, model: 'mock-model', content: 'persist me' }),
@@ -81,7 +127,8 @@ async function generate(baseUrl: string, conversationId: string): Promise<void> 
   assert.equal(response.status, 202);
   assert.ok(isPersistentGenerationCreated(body));
   const reader = await openSse(
-    `${baseUrl}/api/generations/${encodeURIComponent(body.generationId)}/stream`,
+    `${current.baseUrl}/api/generations/${encodeURIComponent(body.generationId)}/stream`,
+    { headers: { Cookie: current.cookie } },
   );
   readers.push(reader);
   const deadline = Date.now() + 10_000;
@@ -104,7 +151,6 @@ async function main(): Promise<void> {
   try {
     const config = loadConfig({
       DATA_DIR: dataDir,
-      LOCAL_USER_ID: '00000000-0000-0000-0000-000000000000',
       LLAMA_BASE_URL: mock.baseUrl,
       DEFAULT_CONTEXT_TOKENS: '4096',
       MAX_OUTPUT_TOKENS: '32',
@@ -112,14 +158,15 @@ async function main(): Promise<void> {
       LOG_LEVEL: 'error',
     });
     let current = await startRoot(config);
-    const firstId = await createConversation(current.baseUrl);
-    const secondId = await createConversation(current.baseUrl);
-    await generate(current.baseUrl, firstId);
+    const userId = current.user.id;
+    const firstId = await createConversation(current);
+    const secondId = await createConversation(current);
+    await generate(current, firstId);
     await stopRoot(current);
 
-    // Restart with the same canonical DATA_DIR.
+    // Restart with the same canonical DATA_DIR and a fresh authenticated session.
     current = await startRoot(config);
-    const persisted = await request(current.baseUrl, `/api/conversations/${firstId}`);
+    const persisted = await request(current, `/api/conversations/${firstId}`);
     assert.equal(persisted.response.status, 200);
     assert.ok(isConversationDetail(persisted.body));
     assert.deepEqual(
@@ -130,27 +177,17 @@ async function main(): Promise<void> {
     await stopRoot(current);
 
     // Deleting the derived index loses nothing and startup rebuilds it.
-    const indexPath = path.join(
-      dataDir,
-      '00000000-0000-0000-0000-000000000000',
-      'index',
-      'chats.json',
-    );
+    const indexPath = path.join(dataDir, userId, 'index', 'chats.json');
     await rm(indexPath);
     current = await startRoot(config);
-    const rebuilt = await request(current.baseUrl, '/api/conversations');
+    const rebuilt = await request(current, '/api/conversations');
     assert.equal(rebuilt.response.status, 200);
     assert.ok(isConversationListResponse(rebuilt.body));
     assert.ok(rebuilt.body.conversations.some((entry) => entry.id === firstId));
     await stopRoot(current);
 
     // A hand edit is reflected by a restart/rebuild, not by the old index.
-    const markdownPath = path.join(
-      dataDir,
-      '00000000-0000-0000-0000-000000000000',
-      'chats',
-      `${firstId}.md`,
-    );
+    const markdownPath = path.join(dataDir, userId, 'chats', `${firstId}.md`);
     const markdown = await readFile(markdownPath, 'utf8');
     await writeFile(
       markdownPath,
@@ -158,7 +195,7 @@ async function main(): Promise<void> {
       'utf8',
     );
     current = await startRoot(config);
-    const edited = await request(current.baseUrl, '/api/conversations');
+    const edited = await request(current, '/api/conversations');
     assert.ok(isConversationListResponse(edited.body));
     assert.equal(
       edited.body.conversations.find((entry) => entry.id === firstId)?.title,
@@ -167,12 +204,7 @@ async function main(): Promise<void> {
 
     // Corrupt only the second file; the first remains usable and malformed
     // content is never repaired or rewritten.
-    const secondPath = path.join(
-      dataDir,
-      '00000000-0000-0000-0000-000000000000',
-      'chats',
-      `${secondId}.md`,
-    );
+    const secondPath = path.join(dataDir, userId, 'chats', `${secondId}.md`);
     await writeFile(
       secondPath,
       `${await readFile(secondPath, 'utf8')}<!-- cc:user id=bad -->\n`,
@@ -180,21 +212,21 @@ async function main(): Promise<void> {
     );
     await stopRoot(current);
     current = await startRoot(config);
-    const listed = await request(current.baseUrl, '/api/conversations');
+    const listed = await request(current, '/api/conversations');
     assert.ok(isConversationListResponse(listed.body));
     assert.equal(listed.body.conversations.find((entry) => entry.id === secondId)?.malformed, true);
-    const malformed = await request(current.baseUrl, `/api/conversations/${secondId}`);
+    const malformed = await request(current, `/api/conversations/${secondId}`);
     assert.equal(malformed.response.status, 422);
     assert.deepEqual(malformed.body, {
       error: { code: 'CONVERSATION_MALFORMED', message: 'Conversation is malformed' },
     });
-    const healthy = await request(current.baseUrl, `/api/conversations/${firstId}`);
+    const healthy = await request(current, `/api/conversations/${firstId}`);
     assert.equal(healthy.response.status, 200);
-    const deleted = await request(current.baseUrl, `/api/conversations/${secondId}`, {
+    const deleted = await request(current, `/api/conversations/${secondId}`, {
       method: 'DELETE',
     });
     assert.equal(deleted.response.status, 204);
-    const afterDelete = await request(current.baseUrl, '/api/conversations');
+    const afterDelete = await request(current, '/api/conversations');
     assert.ok(isConversationListResponse(afterDelete.body));
     assert.equal(
       afterDelete.body.conversations.some((entry) => entry.id === secondId),
@@ -202,7 +234,7 @@ async function main(): Promise<void> {
     );
     await stopRoot(current);
     console.log(
-      'verify:persistence: PASS — restart, rebuild, hand-edit, malformed isolation, delete',
+      'verify:persistence: PASS — authenticated restart, rebuild, hand-edit, malformed isolation, delete',
     );
   } finally {
     for (const reader of readers.splice(0)) await reader.cancel();

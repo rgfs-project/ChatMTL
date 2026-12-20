@@ -3,14 +3,17 @@ import type { AddressInfo, Socket } from 'node:net';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
+import type { PublicUser } from '@shared/auth';
 import { ErrorCode } from '@shared/errors';
 import { GenerationState, type ModelInfo } from '@shared/generation';
 
 import { createApp } from '../app';
 import { GenerationManager } from '../generations/generation-manager';
+import { SingleUserLegacyGenerationService } from '../generations/generation-service';
 import { createNullLogger } from '../logger';
 import { LlamaCppProvider } from '../providers/llama-cpp';
 import type { Provider, ProviderChatRequest, ProviderStreamCallbacks } from '../providers/types';
+import { createTestAuthMiddleware } from '../testing/auth';
 import {
   chatChunk,
   startMockProvider,
@@ -20,6 +23,15 @@ import {
   type RunningMockProvider,
 } from '../testing/mock-provider';
 import { openSse, type SseReader } from '../testing/sse-client';
+
+const TEST_USER: PublicUser = {
+  id: '00000000-0000-0000-0000-000000000000',
+  username: 'legacy',
+  role: 'user',
+  status: 'active',
+  createdAt: '2026-01-01T00:00:00.000Z',
+  updatedAt: '2026-01-01T00:00:00.000Z',
+};
 
 interface Deferred {
   promise: Promise<void>;
@@ -110,7 +122,8 @@ async function startContext(
     maxOutputTokens: 64,
   });
   const app = createApp(createNullLogger(), {
-    generationManager: manager,
+    generationManager: new SingleUserLegacyGenerationService(manager, TEST_USER.id),
+    auth: createTestAuthMiddleware(TEST_USER),
     heartbeatMs: options.heartbeatMs ?? 15_000,
   });
   const server: Server = createServer(app);
@@ -567,7 +580,11 @@ describe('generation HTTP/SSE routes', () => {
   });
 
   it('uses canonical PROVIDER_UNAVAILABLE when no provider is configured', async () => {
-    const app = createApp(createNullLogger());
+    const manager = new GenerationManager({ provider: null });
+    const app = createApp(createNullLogger(), {
+      generationManager: new SingleUserLegacyGenerationService(manager, TEST_USER.id),
+      auth: createTestAuthMiddleware(TEST_USER),
+    });
     const server = createServer(app);
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const address = server.address() as AddressInfo;

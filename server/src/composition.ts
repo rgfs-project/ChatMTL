@@ -1,50 +1,54 @@
 import type { Express } from 'express';
 
+import { AuthService } from './auth/auth-service';
+import { SessionStore } from './auth/session-store';
+import { UserRegistry } from './auth/user-registry';
 import { createApp } from './app';
-import { ConversationIndex } from './conversations/conversation-index';
+import { MultiUserConversationService } from './conversations/multiuser-conversation-service';
 import {
   PROVIDER_DEFAULTS,
+  resolveAuthSettings,
   resolveGenerationSettings,
-  resolveLocalUserId,
   resolveProviderSettings,
   type AppConfig,
 } from './config';
-import {
-  PersistentGenerationManager,
-  type GenerationRouteManager,
-} from './generations/persistent-generation-manager';
+import { MultiUserGenerationService } from './generations/multiuser-generation-service';
 import type { Logger } from './logger';
 import { LlamaCppProvider } from './providers/llama-cpp';
-import { ConversationStorage } from './storage/conversation-storage';
+import { DataPaths } from './storage/paths';
 
 export interface CompositionRoot {
   app: Express;
-  manager: GenerationRouteManager;
+  manager: MultiUserGenerationService;
   provider: LlamaCppProvider | null;
-  storage: ConversationStorage;
-  conversations: ConversationIndex;
-  /** Lazy so constructing a legacy/test root has no filesystem side effects. */
+  storage: MultiUserConversationService;
+  conversations: MultiUserConversationService;
+  users: UserRegistry;
+  sessions: SessionStore;
+  auth: AuthService;
+  /** Lazy so constructing a root has no filesystem side effects. */
   readonly ready: Promise<void>;
+  close(): Promise<void>;
 }
 
-/**
- * The single wiring path from validated configuration to a runnable app.
- * Phase 3 adds canonical storage and its derived index without changing the
- * Phase 2 provider interface or claiming Phase 6 durability.
- */
+/** Single production wiring path: config → accounts/sessions → isolated services → app. */
 export function createCompositionRoot(config: AppConfig, logger: Logger): CompositionRoot {
   const providerSettings = resolveProviderSettings(config);
   const generationSettings = resolveGenerationSettings(config);
+  const authSettings = resolveAuthSettings(config);
   const provider = providerSettings === null ? null : new LlamaCppProvider(providerSettings);
-  const storage = new ConversationStorage({
-    dataDir: config.DATA_DIR,
-    localUserId: resolveLocalUserId(config),
+  const paths = new DataPaths(config.DATA_DIR);
+  const users = new UserRegistry({ paths, logger });
+  const sessions = new SessionStore({
+    paths,
+    absoluteTtlMs: authSettings.sessionAbsoluteTtlMs,
+    idleTtlMs: authSettings.sessionIdleTtlMs,
     logger,
   });
-  const conversations = new ConversationIndex(storage, { logger });
-  const manager = new PersistentGenerationManager({
+  const conversations = new MultiUserConversationService({ paths, users, logger });
+  const manager = new MultiUserGenerationService({
+    conversations,
     provider,
-    storage,
     logger,
     timeoutMs: providerSettings?.timeoutMs ?? PROVIDER_DEFAULTS.timeoutMs,
     maxOutputTokens: providerSettings?.maxOutputTokens ?? PROVIDER_DEFAULTS.maxOutputTokens,
@@ -53,25 +57,48 @@ export function createCompositionRoot(config: AppConfig, logger: Logger): Compos
     retentionMs: generationSettings.retentionMs,
     cap: generationSettings.cap,
   });
-  storage.setIndexInvalidator((id, change) => conversations.invalidate(id, change));
+  users.setPrivilegeChangeHandler(async (change) => {
+    await sessions.revokeAllUser(change.current.id);
+    if (change.current.status === 'disabled') await manager.cancelUser(change.current.id);
+  });
+  const auth = new AuthService({
+    users,
+    sessions,
+    registrationMode: authSettings.registrationMode,
+    secureCookie: authSettings.secureCookie,
+  });
   const app = createApp(logger, {
     generationManager: manager,
     heartbeatMs: generationSettings.heartbeatMs,
-    conversationStorage: storage,
-    conversationIndex: conversations,
+    conversationService: conversations,
+    authService: auth,
   });
   let readyPromise: Promise<void> | null = null;
+  let closePromise: Promise<void> | null = null;
   return {
     app,
     manager,
     provider,
-    storage,
+    storage: conversations,
     conversations,
+    users,
+    sessions,
+    auth,
     get ready() {
-      readyPromise ??= Promise.all([storage.initialize(), conversations.initialize()]).then(
-        () => undefined,
-      );
+      readyPromise ??= (async () => {
+        await users.initialize();
+        await conversations.initialize();
+        await sessions.initialize();
+        await manager.initialize();
+      })();
       return readyPromise;
+    },
+    close() {
+      closePromise ??= (async () => {
+        await manager.closeAsync();
+        auth.close();
+      })();
+      return closePromise;
     },
   };
 }

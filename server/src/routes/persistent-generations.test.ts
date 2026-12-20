@@ -5,17 +5,28 @@ import path from 'node:path';
 import supertest from 'supertest';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import type { PublicUser } from '@shared/auth';
 import { ErrorCode } from '@shared/errors';
 import { GenerationState, type ModelInfo } from '@shared/generation';
 
 import { createApp } from '../app';
 import { ConversationIndex } from '../conversations/conversation-index';
+import { SingleUserPersistentGenerationService } from '../generations/generation-service';
 import { PersistentGenerationManager } from '../generations/persistent-generation-manager';
 import { createNullLogger } from '../logger';
 import type { Provider, ProviderChatRequest, ProviderStreamCallbacks } from '../providers/types';
 import { ConversationStorage } from '../storage/conversation-storage';
+import { createTestAuthMiddleware } from '../testing/auth';
 
 const USER = '00000000-0000-0000-0000-000000000000';
+const TEST_USER: PublicUser = {
+  id: USER,
+  username: 'persistent',
+  role: 'user',
+  status: 'active',
+  createdAt: '2026-01-01T00:00:00.000Z',
+  updatedAt: '2026-01-01T00:00:00.000Z',
+};
 const directories: string[] = [];
 const managers: PersistentGenerationManager[] = [];
 
@@ -69,7 +80,8 @@ async function fixture(options: { cap?: number; defaultContextTokens?: number } 
   });
   managers.push(manager);
   const app = createApp(createNullLogger(), {
-    generationManager: manager,
+    generationManager: new SingleUserPersistentGenerationService(manager, USER),
+    auth: createTestAuthMiddleware(TEST_USER),
     conversationStorage: storage,
     conversationIndex: index,
   });

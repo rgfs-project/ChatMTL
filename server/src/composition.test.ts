@@ -6,6 +6,7 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { isSessionResponse, type PublicUser } from '@shared/auth';
 import { GenerationState } from '@shared/generation';
 
 import { createCompositionRoot, type CompositionRoot } from './composition';
@@ -25,6 +26,9 @@ interface Context {
   root: CompositionRoot;
   mock: RunningMockProvider;
   dataDir: string;
+  user: PublicUser;
+  cookie: string;
+  csrfToken: string;
   close(): Promise<void>;
 }
 
@@ -35,7 +39,6 @@ afterEach(async () => {
   context = undefined;
 });
 
-/** A test deadline, not a sleep: the awaited condition must actually occur. */
 async function withDeadline<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
@@ -50,7 +53,6 @@ async function withDeadline<T>(promise: Promise<T>, timeoutMs: number, label: st
   }
 }
 
-/** Waits for a condition to become true within an overall deadline. */
 async function waitForCondition(
   condition: () => Promise<boolean>,
   timeoutMs: number,
@@ -64,6 +66,33 @@ async function waitForCondition(
   throw new Error(`Timed out waiting for ${label}`);
 }
 
+async function login(baseUrl: string, username: string, password: string) {
+  const response = await fetch(`${baseUrl}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
+    body: JSON.stringify({ username, password }),
+  });
+  const body: unknown = await response.json();
+  expect(response.status).toBe(200);
+  expect(isSessionResponse(body) && body.state === 'authenticated').toBe(true);
+  if (!isSessionResponse(body) || body.state !== 'authenticated') {
+    throw new Error('Login did not return an authenticated session');
+  }
+  const setCookie = response.headers.get('set-cookie');
+  expect(setCookie).toContain('HttpOnly');
+  const cookie = setCookie?.split(';', 1)[0];
+  if (cookie === undefined) throw new Error('Login returned no session cookie');
+  return { user: body.user, csrfToken: body.csrfToken, cookie };
+}
+
+function headers(ctx: Context, stateChanging = false): Record<string, string> {
+  return {
+    Accept: 'application/json',
+    Cookie: ctx.cookie,
+    ...(stateChanging ? { 'Content-Type': 'application/json', 'X-CSRF-Token': ctx.csrfToken } : {}),
+  };
+}
+
 async function startConfiguredRoot(
   options: { env?: Record<string, string>; onStream?: MockStreamHandler } = {},
 ): Promise<Context> {
@@ -71,13 +100,9 @@ async function startConfiguredRoot(
     apiKey: 'composition-secret',
     onStream: options.onStream,
   });
-  const dataDir = await mkdtemp(path.join(tmpdir(), 'chatds-phase3-composition-'));
-  // The same loadConfig -> createCompositionRoot path the production entry
-  // point uses; no hand-reconstructed wiring. Distinct values per setting so
-  // a swapped mapping cannot pass unnoticed.
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'chatds-phase4-composition-'));
   const config = loadConfig({
     DATA_DIR: dataDir,
-    LOCAL_USER_ID: '00000000-0000-0000-0000-000000000000',
     LLAMA_BASE_URL: mock.baseUrl,
     LLAMA_API_KEY: 'composition-secret',
     PROVIDER_TIMEOUT_MS: '1000',
@@ -89,48 +114,67 @@ async function startConfiguredRoot(
     ...options.env,
   });
   const root = createCompositionRoot(config, createNullLogger());
-  await root.ready;
   const server: Server = createServer(root.app);
   const sockets = new Set<Socket>();
   server.on('connection', (socket) => {
     sockets.add(socket);
     socket.on('close', () => sockets.delete(socket));
   });
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => resolve());
-  });
-  const address = server.address() as AddressInfo;
-  const result: Context = {
-    baseUrl: `http://127.0.0.1:${address.port}`,
-    root,
-    mock,
-    dataDir,
-    async close() {
-      if ('closeAsync' in root.manager) await root.manager.closeAsync();
-      else root.manager.close();
-      const closed = new Promise<void>((resolve) => server.close(() => resolve()));
-      for (const socket of [...sockets]) socket.destroy();
-      await closed;
-      await mock.close();
-      await rm(dataDir, { recursive: true, force: true });
-    },
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    await root.close();
+    const serverClosed = server.listening
+      ? new Promise<void>((resolve) => server.close(() => resolve()))
+      : null;
+    for (const socket of [...sockets]) socket.destroy();
+    await serverClosed;
+    await mock.close();
+    await rm(dataDir, { recursive: true, force: true });
   };
-  context = result;
-  return result;
+
+  try {
+    await root.ready;
+    const user = await root.users.createUser({
+      username: 'owner',
+      password: 'verify-password',
+      role: 'admin',
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', () => resolve());
+    });
+    const address = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+    const session = await login(baseUrl, user.username, 'verify-password');
+    const result: Context = {
+      baseUrl,
+      root,
+      mock,
+      dataDir,
+      ...session,
+      close,
+    };
+    context = result;
+    return result;
+  } catch (error) {
+    await close();
+    throw error;
+  }
 }
 
-async function postGeneration(baseUrl: string, content = 'hello'): Promise<string> {
-  const conversationResponse = await fetch(`${baseUrl}/api/conversations`, {
+async function postGeneration(ctx: Context, content = 'hello'): Promise<string> {
+  const conversationResponse = await fetch(`${ctx.baseUrl}/api/conversations`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    headers: headers(ctx, true),
     body: '{}',
   });
   expect(conversationResponse.status).toBe(201);
   const conversation = (await conversationResponse.json()) as { id: string };
-  const response = await fetch(`${baseUrl}/api/generations`, {
+  const response = await fetch(`${ctx.baseUrl}/api/generations`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    headers: headers(ctx, true),
     body: JSON.stringify({
       conversationId: conversation.id,
       model: 'mock-model',
@@ -142,28 +186,26 @@ async function postGeneration(baseUrl: string, content = 'hello'): Promise<strin
   return created.generationId;
 }
 
-/** Observes a generation through its real terminal transition, no polling. */
-async function observeTerminal(manager: CompositionRoot['manager'], id: string) {
+async function observeTerminal(ctx: Context, id: string): Promise<void> {
   let resolveTerminal!: () => void;
   const terminal = new Promise<void>((resolve) => {
     resolveTerminal = resolve;
   });
-  const observation = manager.observe(id, {
+  const observation = await ctx.root.manager.observe(ctx.user.id, id, {
     send(event) {
       if (event.event === 'terminal') resolveTerminal();
     },
   });
-  if (!observation.terminal) {
-    await withDeadline(terminal, 5_000, 'generation terminal event');
-  }
+  if (!observation.terminal) await withDeadline(terminal, 5_000, 'generation terminal event');
 }
 
 describe('composition root', () => {
-  it('boots the production wiring from config and serves models and generations', async () => {
+  it('boots production wiring and serves authenticated models and generations', async () => {
     const ctx = await startConfiguredRoot();
     expect(ctx.root.provider).not.toBeNull();
-
-    const modelsResponse = await fetch(`${ctx.baseUrl}/api/models`);
+    const modelsResponse = await fetch(`${ctx.baseUrl}/api/models`, {
+      headers: headers(ctx),
+    });
     expect(modelsResponse.status).toBe(200);
     const modelsBody = await modelsResponse.json();
     expect(modelsBody).toEqual({
@@ -174,11 +216,11 @@ describe('composition root', () => {
     });
     expect(JSON.stringify(modelsBody)).not.toContain('composition-secret');
 
-    const generationId = await postGeneration(ctx.baseUrl);
-    await observeTerminal(ctx.root.manager, generationId);
-
+    const generationId = await postGeneration(ctx);
+    await observeTerminal(ctx, generationId);
     const snapshotResponse = await fetch(
       `${ctx.baseUrl}/api/generations/${encodeURIComponent(generationId)}`,
+      { headers: headers(ctx) },
     );
     const snapshot = (await snapshotResponse.json()) as { state: string; content: string };
     expect(snapshot.state).toBe(GenerationState.COMPLETED);
@@ -187,15 +229,12 @@ describe('composition root', () => {
 
   it('maps DEFAULT_CONTEXT_TOKENS and MAX_OUTPUT_TOKENS into provider, manager, and upstream', async () => {
     const ctx = await startConfiguredRoot();
-    // Public readonly fields make the config -> object mapping observable.
     expect(ctx.root.provider?.defaultContextTokens).toBe(1234);
     expect(ctx.root.provider?.maxOutputTokens).toBe(37);
     expect(ctx.root.manager.defaultContextTokens).toBe(1234);
     expect(ctx.root.manager.maxOutputTokens).toBe(37);
-
-    const generationId = await postGeneration(ctx.baseUrl);
-    await observeTerminal(ctx.root.manager, generationId);
-    // The manager's maxOutputTokens is what reaches the upstream request.
+    const generationId = await postGeneration(ctx);
+    await observeTerminal(ctx, generationId);
     const chatRequest = ctx.mock.requests.find((request) => request.url === '/v1/chat/completions');
     expect((chatRequest?.body as { max_tokens?: number } | undefined)?.max_tokens).toBe(37);
   });
@@ -206,24 +245,29 @@ describe('composition root', () => {
       onStream: (_request, response) => {
         response.writeHead(200, { 'Content-Type': 'text/event-stream' });
         writeProviderData(response, chatChunk({ content: 'partial' }));
-        // Held open: the configured deadline must fire.
       },
     });
-    const generationId = await postGeneration(ctx.baseUrl);
-    await observeTerminal(ctx.root.manager, generationId);
-    expect(ctx.root.manager.getSnapshot(generationId).state).toBe(GenerationState.TIMED_OUT);
+    const generationId = await postGeneration(ctx);
+    await observeTerminal(ctx, generationId);
+    expect((await ctx.root.manager.getSnapshot(ctx.user.id, generationId)).state).toBe(
+      GenerationState.TIMED_OUT,
+    );
   });
 
   it('maps GENERATION_TTL_MS to terminal record eviction', async () => {
     const ctx = await startConfiguredRoot({ env: { GENERATION_TTL_MS: '80' } });
-    const generationId = await postGeneration(ctx.baseUrl);
-    await observeTerminal(ctx.root.manager, generationId);
-    expect(ctx.root.manager.getSnapshot(generationId).state).toBe(GenerationState.COMPLETED);
-
+    const generationId = await postGeneration(ctx);
+    await observeTerminal(ctx, generationId);
+    expect((await ctx.root.manager.getSnapshot(ctx.user.id, generationId)).state).toBe(
+      GenerationState.COMPLETED,
+    );
     await waitForCondition(
       async () =>
-        (await fetch(`${ctx.baseUrl}/api/generations/${encodeURIComponent(generationId)}`))
-          .status === 404,
+        (
+          await fetch(`${ctx.baseUrl}/api/generations/${encodeURIComponent(generationId)}`, {
+            headers: headers(ctx),
+          })
+        ).status === 404,
       5_000,
       'TTL eviction of the terminal record',
     );
@@ -235,19 +279,18 @@ describe('composition root', () => {
       onStream: (_request, response) => {
         response.writeHead(200, { 'Content-Type': 'text/event-stream' });
         writeProviderData(response, chatChunk({ content: 'held' }));
-        // The active request remains held while the second submission arrives.
       },
     });
-    const first = await postGeneration(ctx.baseUrl);
+    const first = await postGeneration(ctx);
     const conversationResponse = await fetch(`${ctx.baseUrl}/api/conversations`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: headers(ctx, true),
       body: '{}',
     });
     const conversation = (await conversationResponse.json()) as { id: string };
     const secondResponse = await fetch(`${ctx.baseUrl}/api/generations`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: headers(ctx, true),
       body: JSON.stringify({
         conversationId: conversation.id,
         model: 'mock-model',
@@ -261,6 +304,7 @@ describe('composition root', () => {
     expect(ctx.root.manager.size).toBe(1);
     const firstResponse = await fetch(
       `${ctx.baseUrl}/api/generations/${encodeURIComponent(first)}`,
+      { headers: headers(ctx) },
     );
     expect(firstResponse.status).toBe(200);
   });
@@ -271,16 +315,15 @@ describe('composition root', () => {
       onStream: (_request, response) => {
         response.writeHead(200, { 'Content-Type': 'text/event-stream' });
         writeProviderData(response, chatChunk({ content: 'held' }));
-        // Held open so heartbeats are the only further records.
       },
     });
-    const generationId = await postGeneration(ctx.baseUrl);
+    const generationId = await postGeneration(ctx);
     const reader = await openSse(
       `${ctx.baseUrl}/api/generations/${encodeURIComponent(generationId)}/stream`,
+      { headers: { Cookie: ctx.cookie } },
     );
     try {
       expect((await reader.nextEvent())?.event).toBe('snapshot');
-      // Live events may arrive first; read until the heartbeat comment.
       const heartbeat = await withDeadline(
         (async () => {
           while (true) {
@@ -298,14 +341,20 @@ describe('composition root', () => {
     }
   });
 
-  it('boots without a provider and reports PROVIDER_UNAVAILABLE', async () => {
-    const root = createCompositionRoot(loadConfig({}), createNullLogger());
-    expect(root.provider).toBeNull();
+  it('boots without a provider and reports PROVIDER_UNAVAILABLE after login', async () => {
+    const dataDir = await mkdtemp(path.join(tmpdir(), 'chatds-phase4-no-provider-'));
+    const root = createCompositionRoot(loadConfig({ DATA_DIR: dataDir }), createNullLogger());
     const server = createServer(root.app);
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const address = server.address() as AddressInfo;
     try {
-      const response = await fetch(`http://127.0.0.1:${address.port}/api/models`);
+      await root.ready;
+      const user = await root.users.createUser({ username: 'owner', password: 'secret' });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const address = server.address() as AddressInfo;
+      const baseUrl = `http://127.0.0.1:${address.port}`;
+      const session = await login(baseUrl, user.username, 'secret');
+      const response = await fetch(`${baseUrl}/api/models`, {
+        headers: { Cookie: session.cookie },
+      });
       expect(response.status).toBe(502);
       expect(await response.json()).toEqual({
         error: {
@@ -314,8 +363,9 @@ describe('composition root', () => {
         },
       });
     } finally {
-      root.manager.close();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await root.close();
+      if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(dataDir, { recursive: true, force: true });
     }
   });
 });

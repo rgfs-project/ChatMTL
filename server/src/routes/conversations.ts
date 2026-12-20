@@ -8,9 +8,9 @@ import {
 } from '@shared/conversation';
 import { isValidTitle } from '@shared/conversation-format';
 
-import type { ConversationIndex } from '../conversations/conversation-index';
+import { authenticatedRequest, type AuthMiddleware } from '../auth/types';
+import type { ConversationRouteService } from '../conversations/conversation-service';
 import { AppError } from '../errors/app-error';
-import type { ConversationStorage } from '../storage/conversation-storage';
 import { strictObject, validateBody } from '../validation';
 
 export const createConversationBodySchema = strictObject({}).optional();
@@ -24,27 +24,31 @@ function routeId(value: string | string[] | undefined): string {
   return id;
 }
 
-/** Strict, local-identity-only conversation CRUD routes (Phase 3). */
+/** Session-owned conversation CRUD; no route reads a user directory segment. */
 export function createConversationRouter(
-  storage: ConversationStorage,
-  index: ConversationIndex,
+  service: ConversationRouteService,
+  auth: AuthMiddleware,
 ): Router {
   const router = Router();
 
-  router.get('/conversations', async (_req, res, next) => {
+  router.get('/api/conversations', auth.requireAuth, async (req, res, next) => {
     try {
-      res.status(200).json(createConversationListResponse(await index.list()));
+      const userId = authenticatedRequest(req).user.id;
+      res.status(200).json(createConversationListResponse(await service.listConversations(userId)));
     } catch (error) {
       next(error);
     }
   });
 
   router.post(
-    '/conversations',
+    '/api/conversations',
+    auth.requireAuth,
+    auth.requireCsrf,
     validateBody(createConversationBodySchema),
-    async (_req, res, next) => {
+    async (req, res, next) => {
       try {
-        const created = await storage.createConversation();
+        const userId = authenticatedRequest(req).user.id;
+        const created = await service.createConversation(userId);
         res.status(201).json(createConversationDetail(created.id, created.conversation));
       } catch (error) {
         next(error);
@@ -52,10 +56,11 @@ export function createConversationRouter(
     },
   );
 
-  router.get('/conversations/:id', async (req, res, next) => {
+  router.get('/api/conversations/:id', auth.requireAuth, async (req, res, next) => {
     try {
+      const userId = authenticatedRequest(req).user.id;
       const id = routeId(req.params.id);
-      const conversation = await storage.read(id);
+      const conversation = await service.readConversation(userId, id);
       res.status(200).json(createConversationDetail(id, conversation.conversation));
     } catch (error) {
       next(error);
@@ -63,12 +68,15 @@ export function createConversationRouter(
   });
 
   router.patch(
-    '/conversations/:id',
+    '/api/conversations/:id',
+    auth.requireAuth,
+    auth.requireCsrf,
     validateBody(renameConversationBodySchema),
     async (req, res, next) => {
       try {
+        const userId = authenticatedRequest(req).user.id;
         const id = routeId(req.params.id);
-        const renamed = await storage.renameConversation(id, req.body.title);
+        const renamed = await service.renameConversation(userId, id, req.body.title);
         res.status(200).json(createConversationDetail(id, renamed.conversation));
       } catch (error) {
         next(error);
@@ -76,15 +84,21 @@ export function createConversationRouter(
     },
   );
 
-  router.delete('/conversations/:id', async (req, res, next) => {
-    try {
-      const id = routeId(req.params.id);
-      await storage.deleteConversation(id);
-      res.status(204).end();
-    } catch (error) {
-      next(error);
-    }
-  });
+  router.delete(
+    '/api/conversations/:id',
+    auth.requireAuth,
+    auth.requireCsrf,
+    async (req, res, next) => {
+      try {
+        const userId = authenticatedRequest(req).user.id;
+        const id = routeId(req.params.id);
+        await service.deleteConversation(userId, id);
+        res.status(204).end();
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
 
   return router;
 }

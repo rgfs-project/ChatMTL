@@ -10,7 +10,7 @@ import { APP_VERSION } from '@shared/version';
 export function createHealthRouter(): Router {
   const router = Router();
 
-  router.get('/health', (req, res) => {
+  router.get('/api/health', (_req, res) => {
     res.status(200).json(createHealthResponse(APP_VERSION));
   });
 

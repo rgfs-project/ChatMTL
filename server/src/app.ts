@@ -1,54 +1,65 @@
-import express, { type Express } from 'express';
+import express, { type Express, type RequestHandler } from 'express';
 
+import type { AuthService } from './auth/auth-service';
+import type { AuthMiddleware } from './auth/types';
 import { ConversationIndex } from './conversations/conversation-index';
-import { GenerationManager, type GenerationManagerOptions } from './generations/generation-manager';
 import {
-  PersistentGenerationManager,
-  type GenerationRouteManager,
-} from './generations/persistent-generation-manager';
+  SingleUserConversationService,
+  type ConversationRouteService,
+} from './conversations/conversation-service';
+import { AppError } from './errors/app-error';
+import type { GenerationRouteService } from './generations/generation-service';
 import type { Logger } from './logger';
 import { createErrorHandler } from './middleware/error-handler';
 import { notFoundHandler } from './middleware/not-found';
-import type { Provider } from './providers/types';
+import { createAuthRouter } from './routes/auth';
 import { createConversationRouter } from './routes/conversations';
 import { createGenerationRouter } from './routes/generations';
-import type { ConversationStorage } from './storage/conversation-storage';
 import { createHealthRouter } from './routes/health';
+import type { ConversationStorage } from './storage/conversation-storage';
 import { rejectUnparsedBody } from './validation';
 
 /** JSON body size limit for all routes (Phase 1 decision: 100kb). */
 export const JSON_BODY_LIMIT = '100kb';
 
 export interface AppOptions {
-  provider?: Provider | null;
-  generationManager?: GenerationRouteManager;
-  generationOptions?: Omit<GenerationManagerOptions, 'provider' | 'logger'>;
+  generationManager?: GenerationRouteService;
   heartbeatMs?: number;
+  conversationService?: ConversationRouteService;
+  /** Retained for explicit Phase 3 adapters; production passes the façade. */
   conversationStorage?: ConversationStorage;
   conversationIndex?: ConversationIndex;
+  auth?: AuthMiddleware;
+  authService?: AuthService;
 }
 
-/**
- * Builds the Express application. Middleware order matters:
- * body parsing -> routes -> canonical 404 -> canonical error handler.
- * Express 5 forwards rejected async handler promises to the error handler
- * natively; no wrapper libraries are used.
- */
+function deniedAuth(): AuthMiddleware {
+  const requireAuth: RequestHandler = (_req, _res, next) => {
+    next(AppError.unauthenticated());
+  };
+  const requireCsrf: RequestHandler = (_req, _res, next) => {
+    next(AppError.csrfInvalid());
+  };
+  const requireSameOrigin: RequestHandler = (_req, _res, next) => {
+    next(AppError.csrfInvalid('Same-origin request required'));
+  };
+  return { requireAuth, requireCsrf, requireSameOrigin };
+}
+
+/** Builds the application with public routes explicit and all others guarded. */
 export function createApp(logger: Logger, options: AppOptions = {}): Express {
   const app = express();
-  const manager: GenerationRouteManager =
-    options.generationManager ??
-    new GenerationManager({
-      provider: options.provider ?? null,
-      ...options.generationOptions,
-      logger,
-    });
-  const conversationIndex = options.conversationStorage
-    ? (options.conversationIndex ?? new ConversationIndex(options.conversationStorage, { logger }))
-    : undefined;
-  if (options.conversationStorage && conversationIndex) {
+  const auth = options.auth ?? options.authService ?? deniedAuth();
+  let conversationService = options.conversationService;
+  let conversationIndex = options.conversationIndex;
+  if (conversationService === undefined && options.conversationStorage !== undefined) {
+    conversationIndex ??= new ConversationIndex(options.conversationStorage, { logger });
+    conversationService = new SingleUserConversationService(
+      options.conversationStorage,
+      conversationIndex,
+    );
     options.conversationStorage.setIndexInvalidator((id, change) =>
-      conversationIndex.invalidate(id, change),
+      conversationIndex?.invalidate(id, change),
     );
   }
 
@@ -56,24 +67,32 @@ export function createApp(logger: Logger, options: AppOptions = {}): Express {
   app.use(express.json({ limit: JSON_BODY_LIMIT }));
   app.use(rejectUnparsedBody());
 
-  app.use('/api', createHealthRouter());
-  if (options.conversationStorage && conversationIndex) {
-    app.use('/api', createConversationRouter(options.conversationStorage, conversationIndex));
+  app.use(createHealthRouter());
+  if (options.authService !== undefined) app.use(createAuthRouter(options.authService));
+  if (conversationService !== undefined) {
+    app.use(createConversationRouter(conversationService, auth));
   }
-  app.use('/api', createGenerationRouter(manager, { heartbeatMs: options.heartbeatMs }));
+  if (options.generationManager !== undefined) {
+    app.use(
+      createGenerationRouter(options.generationManager, auth, {
+        heartbeatMs: options.heartbeatMs,
+      }),
+    );
+  }
 
   app.locals.conversationStorage = options.conversationStorage;
+  app.locals.conversationService = conversationService;
   app.locals.conversationIndex = conversationIndex;
+  app.locals.auth = auth;
+  app.locals.authService = options.authService;
+  app.locals.generationManager = options.generationManager;
 
   app.use(notFoundHandler);
   app.use(
     createErrorHandler(logger, {
-      persistentGenerationPost: manager instanceof PersistentGenerationManager,
+      persistentGenerationPost: options.generationManager?.kind === 'persistent',
     }),
   );
 
-  // Kept as an internal app local for the entry point's graceful shutdown;
-  // no route serializes app.locals or the manager's internal records.
-  app.locals.generationManager = manager;
   return app;
 }

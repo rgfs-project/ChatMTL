@@ -5,14 +5,24 @@ import path from 'node:path';
 import supertest from 'supertest';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import type { PublicUser } from '@shared/auth';
 import { ErrorCode } from '@shared/errors';
 
 import { createApp } from '../app';
 import { ConversationIndex } from '../conversations/conversation-index';
 import { createNullLogger } from '../logger';
 import { ConversationStorage } from '../storage/conversation-storage';
+import { createTestAuthMiddleware } from '../testing/auth';
 
 const USER = '00000000-0000-0000-0000-000000000000';
+const TEST_USER: PublicUser = {
+  id: USER,
+  username: 'conversations',
+  role: 'user',
+  status: 'active',
+  createdAt: '2026-01-01T00:00:00.000Z',
+  updatedAt: '2026-01-01T00:00:00.000Z',
+};
 const OTHER_USER = '99999999-9999-9999-9999-999999999999';
 const directories: string[] = [];
 
@@ -35,6 +45,7 @@ async function fixture() {
   const index = new ConversationIndex(storage, { logger: createNullLogger() });
   storage.setIndexInvalidator((id, change) => index.invalidate(id, change));
   const app = createApp(createNullLogger(), {
+    auth: createTestAuthMiddleware(TEST_USER),
     conversationStorage: storage,
     conversationIndex: index,
   });
@@ -43,7 +54,7 @@ async function fixture() {
 }
 
 describe('conversation CRUD API (INV-02, INV-03, INV-14)', () => {
-  it('INV-14: creates, lists, opens, renames, and deletes using only configured identity', async () => {
+  it('INV-14: creates, lists, opens, renames, and deletes using only server-side session identity', async () => {
     const { app, storage, directory } = await fixture();
     const created = await supertest(app)
       .post('/api/conversations')

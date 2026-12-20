@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 
+import { isCanonicalUuid } from '@shared/conversation';
 import {
   createGenerationCreated,
   createGenerationSnapshot,
@@ -9,13 +10,11 @@ import {
   type GenerationSseEvent,
 } from '@shared/generation';
 
-import type { GenerationManager, GenerationObserver } from '../generations/generation-manager';
-import {
-  PersistentGenerationManager,
-  persistentGenerationInputSchema,
-  type GenerationRouteManager,
-} from '../generations/persistent-generation-manager';
+import { authenticatedRequest, type AuthMiddleware } from '../auth/types';
 import { AppError } from '../errors/app-error';
+import type { GenerationObserver } from '../generations/generation-manager';
+import type { GenerationRouteService } from '../generations/generation-service';
+import { persistentGenerationInputSchema } from '../generations/persistent-generation-manager';
 import { strictObject, validateBody } from '../validation';
 
 export const generationMessageSchema = strictObject({
@@ -69,12 +68,15 @@ function snapshotDto(snapshot: Parameters<typeof createGenerationSnapshot>[0]) {
 }
 
 function routeId(value: string | string[] | undefined): string {
-  return typeof value === 'string' ? value : '';
+  const id = typeof value === 'string' ? value : '';
+  if (!isCanonicalUuid(id)) throw AppError.generationNotFound();
+  return id;
 }
 
-/** Model discovery and the server-owned generation/observation routes. */
+/** Model discovery and owner-checked generation/observation routes. */
 export function createGenerationRouter(
-  manager: GenerationRouteManager,
+  manager: GenerationRouteService,
+  auth: AuthMiddleware,
   options: GenerationRouteOptions = {},
 ): Router {
   const router = Router();
@@ -83,23 +85,27 @@ export function createGenerationRouter(
     throw new TypeError('SSE heartbeat must be between 1 and 15000 ms');
   }
 
-  router.get('/models', async (req, res, next) => {
+  router.get('/api/models', auth.requireAuth, async (req, res, next) => {
     try {
-      const models = await manager.listModels();
+      const userId = authenticatedRequest(req).user.id;
+      const models = await manager.listModels(userId);
       res.status(200).json(createModelsResponse(models));
     } catch (error) {
       next(error);
     }
   });
 
-  if (manager instanceof PersistentGenerationManager) {
+  if (manager.kind === 'persistent') {
     router.post(
-      '/generations',
+      '/api/generations',
+      auth.requireAuth,
+      auth.requireCsrf,
       validatePersistentBody(persistentGenerationInputSchema),
       async (req, res, next) => {
         try {
+          const userId = authenticatedRequest(req).user.id;
           let responseAttempted = false;
-          const created = await manager.startConversation(req.body, {
+          const created = await manager.startConversation(userId, req.body, {
             afterAccept: (accepted) => {
               responseAttempted = true;
               res
@@ -113,8 +119,6 @@ export function createGenerationRouter(
                 );
             },
           });
-          // Defensive fallback for an alternate manager implementation; the
-          // production callback above is the normal response path.
           if (!responseAttempted && !res.headersSent) {
             res
               .status(202)
@@ -132,33 +136,31 @@ export function createGenerationRouter(
       },
     );
   } else {
-    router.post('/generations', validateBody(startGenerationSchema), async (req, res, next) => {
-      try {
-        const created = await manager.start(req.body);
-        res
-          .status(202)
-          .json(createGenerationCreated(created.generationId, created.assistantMessageId));
-      } catch (error) {
-        next(error);
-      }
-    });
+    router.post(
+      '/api/generations',
+      auth.requireAuth,
+      auth.requireCsrf,
+      validateBody(startGenerationSchema),
+      async (req, res, next) => {
+        try {
+          const userId = authenticatedRequest(req).user.id;
+          const created = await manager.start(userId, req.body);
+          res
+            .status(202)
+            .json(createGenerationCreated(created.generationId, created.assistantMessageId));
+        } catch (error) {
+          next(error);
+        }
+      },
+    );
   }
 
-  router.get('/generations/:id/stream', (req, res, next) => {
+  router.get('/api/generations/:id/stream', auth.requireAuth, async (req, res, next) => {
+    const userId = authenticatedRequest(req).user.id;
     const id = routeId(req.params.id);
     let heartbeat: ReturnType<typeof setInterval> | null = null;
     let cleanedUp = false;
-
-    const cleanup = () => {
-      if (cleanedUp) return;
-      cleanedUp = true;
-      if (heartbeat !== null) {
-        clearInterval(heartbeat);
-        heartbeat = null;
-      }
-      // INV-06: this is observation cleanup only. Never call manager.cancel.
-      manager.unobserve(id, observer);
-    };
+    let observing = false;
 
     const observer: GenerationObserver = {
       send(event) {
@@ -175,65 +177,84 @@ export function createGenerationRouter(
       },
     };
 
-    let observation: ReturnType<GenerationManager['observe']>;
+    const cleanup = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      if (heartbeat !== null) {
+        clearInterval(heartbeat);
+        heartbeat = null;
+      }
+      // INV-06: observation cleanup only; never call manager.cancel.
+      if (observing) manager.unobserve(userId, id, observer);
+    };
+
     try {
-      observation = manager.observe(id, observer);
-    } catch (error) {
-      next(error);
-      return;
-    }
+      // Ownership and record existence are established before SSE headers.
+      const observation = await manager.observe(userId, id, observer);
+      observing = true;
+      res.status(200);
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.removeHeader('Content-Encoding');
+      res.flushHeaders();
 
-    res.status(200);
-    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
-    res.setHeader('X-Accel-Buffering', 'no');
-    res.removeHeader('Content-Encoding');
-    res.flushHeaders();
-
-    res.write(formatSseEvent(observation.snapshotEvent));
-    if (observation.terminal) {
-      res.write(formatSseEvent(manager.terminalEvent(id)));
-      cleanup();
-      res.end();
-      return;
-    }
-
-    heartbeat = setInterval(() => {
-      if (res.writableEnded) {
+      res.write(formatSseEvent(observation.snapshotEvent));
+      if (observation.terminal) {
+        res.write(formatSseEvent(await manager.terminalEvent(userId, id)));
         cleanup();
+        res.end();
         return;
       }
-      try {
-        // SSE comments are heartbeats, not events, and therefore need no id.
-        res.write(': ping\n\n');
-      } catch {
-        cleanup();
-      }
-    }, heartbeatMs);
-    heartbeat.unref?.();
 
-    res.on('close', cleanup);
-    res.on('error', cleanup);
-    req.on('aborted', cleanup);
-  });
+      heartbeat = setInterval(() => {
+        if (res.writableEnded) {
+          cleanup();
+          return;
+        }
+        try {
+          res.write(': ping\n\n');
+        } catch {
+          cleanup();
+        }
+      }, heartbeatMs);
+      heartbeat.unref?.();
 
-  router.get('/generations/:id', (req, res, next) => {
-    try {
-      res.status(200).json(snapshotDto(manager.getSnapshot(routeId(req.params.id))));
+      res.on('close', cleanup);
+      res.on('error', cleanup);
+      req.on('aborted', cleanup);
     } catch (error) {
+      cleanup();
       next(error);
     }
   });
 
-  router.post('/generations/:id/cancel', validateBody(emptyBodySchema), async (req, res, next) => {
+  router.get('/api/generations/:id', auth.requireAuth, async (req, res, next) => {
     try {
-      const snapshot = await manager.cancel(routeId(req.params.id));
+      const userId = authenticatedRequest(req).user.id;
+      const snapshot = await manager.getSnapshot(userId, routeId(req.params.id));
       res.status(200).json(snapshotDto(snapshot));
     } catch (error) {
       next(error);
     }
   });
+
+  router.post(
+    '/api/generations/:id/cancel',
+    auth.requireAuth,
+    auth.requireCsrf,
+    validateBody(emptyBodySchema),
+    async (req, res, next) => {
+      try {
+        const userId = authenticatedRequest(req).user.id;
+        const snapshot = await manager.cancel(userId, routeId(req.params.id));
+        res.status(200).json(snapshotDto(snapshot));
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
 
   return router;
 }
