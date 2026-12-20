@@ -3,7 +3,12 @@ import { createModelInfo, type ModelInfo } from '@shared/generation';
 
 import { MAX_TIMER_MS, type ProviderSettings } from '../config';
 import { ProviderCancelledError, ProviderError, normalizeProviderError } from './errors';
-import type { Provider, ProviderChatRequest, ProviderStreamCallbacks } from './types';
+import {
+  serializeProviderChatRequest,
+  type Provider,
+  type ProviderChatRequest,
+  type ProviderStreamCallbacks,
+} from './types';
 
 /**
  * Hard bound (in UTF-8 wire bytes) for one parsing batch of complete SSE
@@ -453,6 +458,14 @@ export class LlamaCppProvider implements Provider {
       timedOut = true;
       controller.abort();
     });
+    const externalSignal = request.signal;
+    const abortFromServer = () => controller.abort();
+    if (externalSignal?.aborted) {
+      clearTimeout(timer);
+      this.controllers.delete(request.requestId);
+      throw new ProviderCancelledError();
+    }
+    externalSignal?.addEventListener('abort', abortFromServer, { once: true });
 
     try {
       let response: Response;
@@ -463,15 +476,7 @@ export class LlamaCppProvider implements Provider {
             ...this.headers('text/event-stream'),
             'Content-Type': 'application/json',
           },
-          body: JSON.stringify({
-            model: request.model,
-            messages: request.messages.map((message) => ({
-              role: message.role,
-              content: message.content,
-            })),
-            stream: true,
-            max_tokens: request.maxOutputTokens,
-          }),
+          body: serializeProviderChatRequest(request),
           signal: controller.signal,
         });
       } catch {
@@ -536,6 +541,7 @@ export class LlamaCppProvider implements Provider {
       throw normalizeProviderError(error);
     } finally {
       clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', abortFromServer);
       this.controllers.delete(request.requestId);
     }
   }

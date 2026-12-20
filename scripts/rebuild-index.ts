@@ -14,7 +14,7 @@ async function main(): Promise<void> {
     logger,
   });
   const index = new ConversationIndex(storage, { logger });
-  storage.setIndexInvalidator((id) => index.invalidate(id));
+  storage.setIndexInvalidator((id, change) => index.invalidate(id, change));
   const entries = await index.rebuild();
   process.stdout.write(`${JSON.stringify({ rebuilt: entries.length })}\n`);
 }

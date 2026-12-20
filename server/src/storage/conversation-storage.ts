@@ -72,7 +72,10 @@ export interface ConversationStorageOptions {
   idFactory?: () => string;
   startedAt?: number;
   /** Derived-index invalidation is deliberately outside the canonical write. */
-  onIndexInvalidate?: (conversationId: string | null) => Promise<void> | void;
+  onIndexInvalidate?: (
+    conversationId: string | null,
+    change?: 'changed' | 'deleted',
+  ) => Promise<void> | void;
   /** Called after the durable mark and while the conversation lock is held. */
   onDeletionMark?: (conversationId: string) => Promise<void> | void;
 }
@@ -96,7 +99,7 @@ const DELETING_FILE =
   /^\.([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.deleting$/;
 const SIDECAR_FILE =
   /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.tools\.json$/;
-const TEMP_FILE = /^\..+\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
+const TEMP_FILE = /^\..+\.[A-Za-z0-9_-]+\.tmp$/;
 
 function errorCode(error: unknown): string | undefined {
   return (error as { code?: unknown })?.code as string | undefined;
@@ -144,7 +147,7 @@ export class ConversationStorage {
   private readonly idFactory: () => string;
   private readonly startedAt: number;
   private onIndexInvalidate: ConversationStorageOptions['onIndexInvalidate'];
-  private readonly onDeletionMark: ConversationStorageOptions['onDeletionMark'];
+  private onDeletionMark: ConversationStorageOptions['onDeletionMark'];
   private readonly autoTitleDisabled = new Set<string>();
   private initialization: Promise<void> | null = null;
 
@@ -169,6 +172,11 @@ export class ConversationStorage {
     this.onIndexInvalidate = invalidator;
   }
 
+  /** Register the process-local active-generation deletion barrier hook. */
+  setDeletionMarkHandler(handler: ConversationStorageOptions['onDeletionMark']): void {
+    this.onDeletionMark = handler;
+  }
+
   /** Initializes once; every public operation waits for this before requests. */
   initialize(): Promise<void> {
     if (this.initialization === null) {
@@ -184,9 +192,12 @@ export class ConversationStorage {
     return this.initialize();
   }
 
-  private async notifyIndex(conversationId: string | null): Promise<void> {
+  private async notifyIndex(
+    conversationId: string | null,
+    change: 'changed' | 'deleted' = 'changed',
+  ): Promise<void> {
     try {
-      await this.onIndexInvalidate?.(conversationId);
+      await this.onIndexInvalidate?.(conversationId, change);
     } catch (error) {
       // The Markdown is canonical.  A derived-index failure must not turn a
       // committed canonical mutation into a false rollback or data loss.
@@ -457,7 +468,7 @@ export class ConversationStorage {
       await this.onDeletionMark?.(conversationId);
       await removeFile(this.paths, mark, false);
       await removeFile(this.paths, this.paths.toolSidecarPath(conversationId));
-      await this.notifyIndex(conversationId);
+      await this.notifyIndex(conversationId, 'deleted');
     } catch (error) {
       // The mark remains whenever any later step fails, so startup resumes
       // deletion instead of resurrecting the parent.
@@ -478,7 +489,7 @@ export class ConversationStorage {
   private async resumeDeletionMark(conversationId: string): Promise<void> {
     await removeFile(this.paths, this.paths.deletionMarkPath(conversationId), false);
     await removeFile(this.paths, this.paths.toolSidecarPath(conversationId));
-    await this.notifyIndex(conversationId);
+    await this.notifyIndex(conversationId, 'deleted');
   }
 
   /** Read sidecar schema without ever trusting it for orphan cleanup. */
@@ -559,6 +570,19 @@ export class ConversationStorage {
     for (const id of marks) {
       if (canonical.has(id)) {
         throw new Error('Canonical Markdown and deletion mark coexist; startup aborted');
+      }
+    }
+    // Complete the read-only canonical inventory before removing any mark or
+    // sidecar. Malformed content is a classified, isolated conversation (not
+    // a startup I/O abort); unreadable/missing-during-inventory I/O aborts
+    // before the mutation pass and preserves every deletion artifact.
+    for (const id of [...canonical].sort()) {
+      const result = await this.readResultLocked(id);
+      if (result.status === 'malformed') {
+        this.logger?.warn('malformed conversation isolated during startup inventory', {
+          conversationId: id,
+          line: result.line,
+        });
       }
     }
     for (const id of [...marks].sort()) {

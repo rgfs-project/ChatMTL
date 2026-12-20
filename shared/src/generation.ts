@@ -44,6 +44,11 @@ export interface GenerationCreated {
   assistantMessageId: string;
 }
 
+/** Phase 3 adds the durable user id to the acceptance response. */
+export interface PersistentGenerationCreated extends GenerationCreated {
+  userMessageId: string;
+}
+
 export interface GenerationSnapshot {
   generationId: string;
   assistantMessageId: string;
@@ -83,6 +88,14 @@ export function createGenerationCreated(
   assistantMessageId: string,
 ): GenerationCreated {
   return { generationId, assistantMessageId };
+}
+
+export function createPersistentGenerationCreated(
+  generationId: string,
+  userMessageId: string,
+  assistantMessageId: string,
+): PersistentGenerationCreated {
+  return { generationId, userMessageId, assistantMessageId };
 }
 
 export function createModelInfo(id: string, contextLength?: number): ModelInfo {
@@ -168,6 +181,18 @@ export function isGenerationCreated(value: unknown): value is GenerationCreated 
     hasExactKeys(value, ['generationId', 'assistantMessageId']) &&
     isNonEmptyString(value.generationId) &&
     isNonEmptyString(value.assistantMessageId)
+  );
+}
+
+export function isPersistentGenerationCreated(
+  value: unknown,
+): value is PersistentGenerationCreated {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, ['generationId', 'assistantMessageId', 'userMessageId']) &&
+    isNonEmptyString(value.generationId) &&
+    isNonEmptyString(value.assistantMessageId) &&
+    isNonEmptyString(value.userMessageId)
   );
 }
 

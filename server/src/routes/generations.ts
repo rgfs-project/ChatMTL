@@ -5,10 +5,17 @@ import {
   createGenerationCreated,
   createGenerationSnapshot,
   createModelsResponse,
+  createPersistentGenerationCreated,
   type GenerationSseEvent,
 } from '@shared/generation';
 
-import { GenerationManager, type GenerationObserver } from '../generations/generation-manager';
+import type { GenerationManager, GenerationObserver } from '../generations/generation-manager';
+import {
+  PersistentGenerationManager,
+  persistentGenerationInputSchema,
+  type GenerationRouteManager,
+} from '../generations/persistent-generation-manager';
+import { AppError } from '../errors/app-error';
 import { strictObject, validateBody } from '../validation';
 
 export const generationMessageSchema = strictObject({
@@ -26,6 +33,28 @@ export const startGenerationSchema = strictObject({
 });
 
 const emptyBodySchema = z.strictObject({}).optional();
+
+function validatePersistentBody(schema: typeof persistentGenerationInputSchema) {
+  const validate = validateBody(schema);
+  return (
+    req: Parameters<typeof validate>[0],
+    res: Parameters<typeof validate>[1],
+    next: Parameters<typeof validate>[2],
+  ) => {
+    validate(req, res, (error?: unknown) => {
+      if (error instanceof AppError) {
+        next(
+          new AppError(error.status, error.code, error.message, {
+            ...error.details,
+            persistence: 'none',
+          }),
+        );
+        return;
+      }
+      next(error);
+    });
+  };
+}
 
 export interface GenerationRouteOptions {
   heartbeatMs?: number;
@@ -45,7 +74,7 @@ function routeId(value: string | string[] | undefined): string {
 
 /** Model discovery and the server-owned generation/observation routes. */
 export function createGenerationRouter(
-  manager: GenerationManager,
+  manager: GenerationRouteManager,
   options: GenerationRouteOptions = {},
 ): Router {
   const router = Router();
@@ -63,16 +92,57 @@ export function createGenerationRouter(
     }
   });
 
-  router.post('/generations', validateBody(startGenerationSchema), async (req, res, next) => {
-    try {
-      const created = await manager.start(req.body);
-      res
-        .status(202)
-        .json(createGenerationCreated(created.generationId, created.assistantMessageId));
-    } catch (error) {
-      next(error);
-    }
-  });
+  if (manager instanceof PersistentGenerationManager) {
+    router.post(
+      '/generations',
+      validatePersistentBody(persistentGenerationInputSchema),
+      async (req, res, next) => {
+        try {
+          let responseAttempted = false;
+          const created = await manager.startConversation(req.body, {
+            afterAccept: (accepted) => {
+              responseAttempted = true;
+              res
+                .status(202)
+                .json(
+                  createPersistentGenerationCreated(
+                    accepted.generationId,
+                    accepted.userMessageId,
+                    accepted.assistantMessageId,
+                  ),
+                );
+            },
+          });
+          // Defensive fallback for an alternate manager implementation; the
+          // production callback above is the normal response path.
+          if (!responseAttempted && !res.headersSent) {
+            res
+              .status(202)
+              .json(
+                createPersistentGenerationCreated(
+                  created.generationId,
+                  created.userMessageId,
+                  created.assistantMessageId,
+                ),
+              );
+          }
+        } catch (error) {
+          next(error);
+        }
+      },
+    );
+  } else {
+    router.post('/generations', validateBody(startGenerationSchema), async (req, res, next) => {
+      try {
+        const created = await manager.start(req.body);
+        res
+          .status(202)
+          .json(createGenerationCreated(created.generationId, created.assistantMessageId));
+      } catch (error) {
+        next(error);
+      }
+    });
+  }
 
   router.get('/generations/:id/stream', (req, res, next) => {
     const id = routeId(req.params.id);
@@ -156,9 +226,10 @@ export function createGenerationRouter(
     }
   });
 
-  router.post('/generations/:id/cancel', validateBody(emptyBodySchema), (req, res, next) => {
+  router.post('/generations/:id/cancel', validateBody(emptyBodySchema), async (req, res, next) => {
     try {
-      res.status(200).json(snapshotDto(manager.cancel(routeId(req.params.id))));
+      const snapshot = await manager.cancel(routeId(req.params.id));
+      res.status(200).json(snapshotDto(snapshot));
     } catch (error) {
       next(error);
     }

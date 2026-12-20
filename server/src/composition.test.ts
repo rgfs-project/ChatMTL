@@ -1,5 +1,8 @@
 import { createServer, type Server } from 'node:http';
+import { mkdtemp, rm } from 'node:fs/promises';
 import type { AddressInfo, Socket } from 'node:net';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -21,6 +24,7 @@ interface Context {
   baseUrl: string;
   root: CompositionRoot;
   mock: RunningMockProvider;
+  dataDir: string;
   close(): Promise<void>;
 }
 
@@ -67,10 +71,13 @@ async function startConfiguredRoot(
     apiKey: 'composition-secret',
     onStream: options.onStream,
   });
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'chatds-phase3-composition-'));
   // The same loadConfig -> createCompositionRoot path the production entry
   // point uses; no hand-reconstructed wiring. Distinct values per setting so
   // a swapped mapping cannot pass unnoticed.
   const config = loadConfig({
+    DATA_DIR: dataDir,
+    LOCAL_USER_ID: '00000000-0000-0000-0000-000000000000',
     LLAMA_BASE_URL: mock.baseUrl,
     LLAMA_API_KEY: 'composition-secret',
     PROVIDER_TIMEOUT_MS: '1000',
@@ -82,6 +89,7 @@ async function startConfiguredRoot(
     ...options.env,
   });
   const root = createCompositionRoot(config, createNullLogger());
+  await root.ready;
   const server: Server = createServer(root.app);
   const sockets = new Set<Socket>();
   server.on('connection', (socket) => {
@@ -97,25 +105,36 @@ async function startConfiguredRoot(
     baseUrl: `http://127.0.0.1:${address.port}`,
     root,
     mock,
+    dataDir,
     async close() {
-      root.manager.close();
+      if ('closeAsync' in root.manager) await root.manager.closeAsync();
+      else root.manager.close();
       const closed = new Promise<void>((resolve) => server.close(() => resolve()));
       for (const socket of [...sockets]) socket.destroy();
       await closed;
       await mock.close();
+      await rm(dataDir, { recursive: true, force: true });
     },
   };
   context = result;
   return result;
 }
 
-async function postGeneration(baseUrl: string): Promise<string> {
+async function postGeneration(baseUrl: string, content = 'hello'): Promise<string> {
+  const conversationResponse = await fetch(`${baseUrl}/api/conversations`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: '{}',
+  });
+  expect(conversationResponse.status).toBe(201);
+  const conversation = (await conversationResponse.json()) as { id: string };
   const response = await fetch(`${baseUrl}/api/generations`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify({
+      conversationId: conversation.id,
       model: 'mock-model',
-      messages: [{ role: 'user', content: 'hello' }],
+      content,
     }),
   });
   expect(response.status).toBe(202);
@@ -210,29 +229,40 @@ describe('composition root', () => {
     );
   });
 
-  it('maps GENERATION_CAP to retention capping', async () => {
+  it('maps GENERATION_CAP to a non-evicting 409 at capacity', async () => {
     const ctx = await startConfiguredRoot({
       env: { GENERATION_CAP: '1' },
       onStream: (_request, response) => {
         response.writeHead(200, { 'Content-Type': 'text/event-stream' });
         writeProviderData(response, chatChunk({ content: 'held' }));
-        // Both generations stay active; cap pressure must evict the oldest.
+        // The active request remains held while the second submission arrives.
       },
     });
     const first = await postGeneration(ctx.baseUrl);
-    const second = await postGeneration(ctx.baseUrl);
-
-    // Cap enforcement is synchronous within start(): the oldest active
-    // record is cancelled through the guard and evicted.
+    const conversationResponse = await fetch(`${ctx.baseUrl}/api/conversations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    const conversation = (await conversationResponse.json()) as { id: string };
+    const secondResponse = await fetch(`${ctx.baseUrl}/api/generations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        conversationId: conversation.id,
+        model: 'mock-model',
+        content: 'second',
+      }),
+    });
+    expect(secondResponse.status).toBe(409);
+    expect(((await secondResponse.json()) as { error: { code: string } }).error.code).toBe(
+      'GENERATION_CAPACITY',
+    );
     expect(ctx.root.manager.size).toBe(1);
     const firstResponse = await fetch(
       `${ctx.baseUrl}/api/generations/${encodeURIComponent(first)}`,
     );
-    expect(firstResponse.status).toBe(404);
-    const secondResponse = await fetch(
-      `${ctx.baseUrl}/api/generations/${encodeURIComponent(second)}`,
-    );
-    expect(secondResponse.status).toBe(200);
+    expect(firstResponse.status).toBe(200);
   });
 
   it('maps SSE_HEARTBEAT_MS to stream heartbeat comments', async () => {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { ConfigError, loadConfig } from './config';
+import { ConfigError, DEFAULT_LOCAL_USER_ID, loadConfig, resolveLocalUserId } from './config';
 
 describe('loadConfig', () => {
   it('applies safe defaults when no variables are set', () => {
@@ -68,4 +68,17 @@ describe('loadConfig', () => {
     const config = loadConfig({ PATH: '/usr/bin', HOME: '/root', PORT: '3001' });
     expect(config.PORT).toBe(3001);
   });
+
+  it('INV-14: uses the fixed local identity only when configuration omits it', () => {
+    expect(resolveLocalUserId(loadConfig({}))).toBe(DEFAULT_LOCAL_USER_ID);
+    const configured = '11111111-1111-1111-1111-111111111111';
+    expect(resolveLocalUserId(loadConfig({ LOCAL_USER_ID: configured }))).toBe(configured);
+  });
+
+  it.each(['AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA', '_system', '../outside', 'not-a-uuid'])(
+    'INV-14: rejects non-canonical LOCAL_USER_ID %s at boot',
+    (value) => {
+      expect(() => loadConfig({ LOCAL_USER_ID: value })).toThrow(/LOCAL_USER_ID/);
+    },
+  );
 });

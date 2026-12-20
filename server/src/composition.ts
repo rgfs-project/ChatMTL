@@ -9,14 +9,17 @@ import {
   resolveProviderSettings,
   type AppConfig,
 } from './config';
-import { GenerationManager } from './generations/generation-manager';
+import {
+  PersistentGenerationManager,
+  type GenerationRouteManager,
+} from './generations/persistent-generation-manager';
 import type { Logger } from './logger';
 import { LlamaCppProvider } from './providers/llama-cpp';
 import { ConversationStorage } from './storage/conversation-storage';
 
 export interface CompositionRoot {
   app: Express;
-  manager: GenerationManager;
+  manager: GenerationRouteManager;
   provider: LlamaCppProvider | null;
   storage: ConversationStorage;
   conversations: ConversationIndex;
@@ -33,8 +36,15 @@ export function createCompositionRoot(config: AppConfig, logger: Logger): Compos
   const providerSettings = resolveProviderSettings(config);
   const generationSettings = resolveGenerationSettings(config);
   const provider = providerSettings === null ? null : new LlamaCppProvider(providerSettings);
-  const manager = new GenerationManager({
+  const storage = new ConversationStorage({
+    dataDir: config.DATA_DIR,
+    localUserId: resolveLocalUserId(config),
+    logger,
+  });
+  const conversations = new ConversationIndex(storage, { logger });
+  const manager = new PersistentGenerationManager({
     provider,
+    storage,
     logger,
     timeoutMs: providerSettings?.timeoutMs ?? PROVIDER_DEFAULTS.timeoutMs,
     maxOutputTokens: providerSettings?.maxOutputTokens ?? PROVIDER_DEFAULTS.maxOutputTokens,
@@ -43,13 +53,7 @@ export function createCompositionRoot(config: AppConfig, logger: Logger): Compos
     retentionMs: generationSettings.retentionMs,
     cap: generationSettings.cap,
   });
-  const storage = new ConversationStorage({
-    dataDir: config.DATA_DIR,
-    localUserId: resolveLocalUserId(config),
-    logger,
-  });
-  const conversations = new ConversationIndex(storage, { logger });
-  storage.setIndexInvalidator((id) => conversations.invalidate(id));
+  storage.setIndexInvalidator((id, change) => conversations.invalidate(id, change));
   const app = createApp(logger, {
     generationManager: manager,
     heartbeatMs: generationSettings.heartbeatMs,

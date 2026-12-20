@@ -108,15 +108,19 @@ describe('atomic durable storage and locking', () => {
       paths.conversationPath(ID),
       '55555555-5555-5555-5555-555555555555',
     );
+    const genericTemp = path.join(paths.chatsDirectory(), '.conversation.md.random.tmp');
     const unknown = path.join(paths.chatsDirectory(), 'keep.tmp');
     await writeFile(oldTemp, 'partial', 'utf8');
+    await writeFile(genericTemp, 'partial', 'utf8');
     await writeFile(unknown, 'keep', 'utf8');
     const old = new Date(Date.now() - 60_000);
     const { utimes } = await import('node:fs/promises');
     await utimes(oldTemp, old, old);
+    await utimes(genericTemp, old, old);
     const store = storage(directory, { startedAt: Date.now() });
     await store.initialize();
     await expect(stat(oldTemp)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(stat(genericTemp)).rejects.toMatchObject({ code: 'ENOENT' });
     expect(await readFile(unknown, 'utf8')).toBe('keep');
   });
 
@@ -277,6 +281,60 @@ describe('malformed and deletion behavior (INV-10)', () => {
     expect(await readFile(sidecar, 'utf8')).toBe(invalidBytes);
   });
 
+  it('INV-10: an unreadable sidecar disables every tool and remains untouched', async () => {
+    const directory = await dataDir();
+    const store = storage(directory);
+    await store.createConversation({ id: ID });
+    const sidecar = store.paths.toolSidecarPath(ID);
+    // A directory at the file path produces a real read error on the supported
+    // Node filesystems without relying on POSIX permission-bit behavior.
+    await mkdir(sidecar);
+    expect(await store.readToolSidecar(ID)).toEqual({
+      disabledTools: [],
+      allToolsDisabled: true,
+      valid: false,
+    });
+    expect((await stat(sidecar)).isDirectory()).toBe(true);
+    await expect(store.readToolSidecar(OTHER)).rejects.toMatchObject({
+      code: ErrorCode.NOT_FOUND,
+    });
+  });
+
+  it('INV-08/INV-10: cleanup and inventory failures abort before deletion sweeps', async () => {
+    const directory = await dataDir();
+    const store = storage(directory);
+    await store.createConversation({ id: ID });
+    await store.createConversation({ id: OTHER });
+    const sidecar = store.paths.toolSidecarPath(OTHER);
+    const invalidSidecar = '{not json';
+    await writeFile(sidecar, invalidSidecar, 'utf8');
+    store.setDeletionMarkHandler(() => {
+      throw new Error('simulated crash after mark');
+    });
+    await expect(store.deleteConversation(OTHER)).rejects.toThrow(/simulated crash/);
+    const mark = store.paths.deletionMarkPath(OTHER);
+    expect((await stat(mark)).isFile()).toBe(true);
+
+    const cleanupFailure = storage(directory);
+    cleanupFailure.cleanupTempFiles = async () => {
+      throw new Error('simulated temp-cleanup failure');
+    };
+    await expect(cleanupFailure.initialize()).rejects.toThrow(/temp-cleanup/);
+    expect((await stat(mark)).isFile()).toBe(true);
+    expect(await readFile(sidecar, 'utf8')).toBe(invalidSidecar);
+
+    const inventoryFailure = storage(directory);
+    const readLocked = inventoryFailure.readResultLocked.bind(inventoryFailure);
+    inventoryFailure.readResultLocked = async (conversationId) => {
+      if (conversationId === ID) throw new Error('simulated inventory read failure');
+      return readLocked(conversationId);
+    };
+    await expect(inventoryFailure.initialize()).rejects.toThrow(/inventory read/);
+    expect((await stat(mark)).isFile()).toBe(true);
+    expect(await readFile(sidecar, 'utf8')).toBe(invalidSidecar);
+    expect((await stat(store.paths.conversationPath(ID))).isFile()).toBe(true);
+  });
+
   it('INV-10: startup removes a validated orphan sidecar without trusting its JSON', async () => {
     const directory = await dataDir();
     const store = storage(directory);
@@ -291,6 +349,23 @@ describe('malformed and deletion behavior (INV-10)', () => {
 });
 
 describe('storage errors', () => {
+  it('INV-10: filesystem read failures remain distinct from malformed content', async () => {
+    const directory = await dataDir();
+    const store = storage(directory);
+    await store.createConversation({ id: ID });
+    const canonical = store.paths.conversationPath(ID);
+    await rm(canonical);
+    await mkdir(canonical);
+    const error = await store.readResult(ID).then(
+      () => {
+        throw new Error('Expected the directory read to fail');
+      },
+      (reason: unknown) => reason,
+    );
+    expect(error).not.toBeInstanceOf(AppError);
+    expect((error as { code?: string }).code).not.toBe(ErrorCode.CONVERSATION_MALFORMED);
+  });
+
   it('keeps AppError malformed and not-found classes distinct', async () => {
     const directory = await dataDir();
     const store = storage(directory);

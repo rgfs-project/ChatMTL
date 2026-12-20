@@ -90,15 +90,35 @@ const BODY_PARSER_ERROR_MAPPINGS: ReadonlyMap<string, BodyParserErrorMapping> = 
  * is logged server-side only. Known body-parser failures are mapped explicitly
  * to the Phase 1 codes without exposing parser messages or request bodies.
  */
-export function createErrorHandler(logger: Logger): ErrorRequestHandler {
+export interface ErrorHandlerOptions {
+  /** Adds definite pre-append metadata only to the Phase 3 generation POST. */
+  persistentGenerationPost?: boolean;
+}
+
+export function createErrorHandler(
+  logger: Logger,
+  options: ErrorHandlerOptions = {},
+): ErrorRequestHandler {
   return (err: unknown, req, res, next) => {
     if (res.headersSent) {
       next(err);
       return;
     }
+    const persistentGenerationPost =
+      options.persistentGenerationPost === true &&
+      req.method === 'POST' &&
+      req.originalUrl.split('?', 1)[0] === '/api/generations';
+    const persistenceDetails = (
+      details: Record<string, unknown> | undefined,
+    ): Record<string, unknown> | undefined =>
+      persistentGenerationPost && details?.persistence === undefined
+        ? { ...details, persistence: 'none' }
+        : details;
 
     if (err instanceof AppError) {
-      res.status(err.status).json(createErrorBody(err.code, err.message, err.details));
+      res
+        .status(err.status)
+        .json(createErrorBody(err.code, err.message, persistenceDetails(err.details)));
       return;
     }
 
@@ -108,7 +128,13 @@ export function createErrorHandler(logger: Logger): ErrorRequestHandler {
     if (bodyParserMapping !== undefined) {
       res
         .status(bodyParserMapping.status)
-        .json(createErrorBody(bodyParserMapping.code, bodyParserMapping.message));
+        .json(
+          createErrorBody(
+            bodyParserMapping.code,
+            bodyParserMapping.message,
+            persistenceDetails(undefined),
+          ),
+        );
       return;
     }
 

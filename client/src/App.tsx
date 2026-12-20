@@ -1,4 +1,4 @@
-import GenerationPanel from './GenerationPanel';
+import ConversationPanel from './ConversationPanel';
 import HealthStatus from './HealthStatus';
 
 export default function App() {
@@ -8,7 +8,7 @@ export default function App() {
         <h1 className="title">ChatDS</h1>
         <p className="subtitle">Self-hosted chat with canonical Markdown storage.</p>
       </header>
-      <GenerationPanel />
+      <ConversationPanel />
       <HealthStatus />
     </main>
   );

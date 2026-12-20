@@ -26,7 +26,8 @@
     "probe:provider": "node --import tsx scripts/probe-provider.ts",
     "index:rebuild": "node --import tsx scripts/rebuild-index.ts",
     "verify:generation": "node --import tsx scripts/verify-generation.ts",
-    "verify": "node scripts/verify.mjs && npm run verify:generation && node scripts/verify-dev-server.mjs"
+    "verify:persistence": "node --import tsx scripts/verify-persistence.ts",
+    "verify": "node scripts/verify.mjs && npm run verify:generation && npm run verify:persistence && node scripts/verify-dev-server.mjs"
   },
   "dependencies": {
     "express": "^5.3.0",

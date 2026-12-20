@@ -409,6 +409,11 @@ export class CanonicalBodyNormalizer {
     return this;
   }
 
+  /** Current normalized prefix; pending trailing breaks remain unemitted. */
+  current(): string {
+    return this.output;
+  }
+
   end(): string {
     if (this.ended) return this.output;
     this.ended = true;
@@ -910,9 +915,9 @@ export function serializeConversation(conversation: Conversation): string {
     if (block === undefined) continue;
     const body = block.body.split('\n').map(escapeCanonicalBodyLine).join('\n');
     const separator = index === conversation.messages.length - 1 ? '\n' : '\n\n';
-    // A terminal lone CR would otherwise combine with the framing LF and be
-    // read as CRLF.  Doubling only that CR makes the framing unambiguous;
-    // parsing the resulting CRCRLF yields the original lone CR plus framing.
+    // Contracts §3.5 CR stuffing applies to the body plus its framing
+    // separator: every CRLF becomes CRCRLF. The parser's global CRLF → LF
+    // normalization then removes exactly one CR and restores the model.
     const framedBody = `${body}${separator}`.replace(/\r\n/g, '\r\r\n');
     output += `${delimiterFor(block)}\n${framedBody}`;
   }

@@ -21,6 +21,8 @@ async function main(): Promise<void> {
   try {
     await ready;
   } catch (error) {
+    if ('closeAsync' in manager) await manager.closeAsync();
+    else manager.close();
     logger.error('startup recovery failed', { err: error });
     process.stderr.write('ChatDS failed to start: storage recovery failed\n');
     process.exitCode = 1;

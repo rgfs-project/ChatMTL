@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -33,7 +33,7 @@ async function fixture() {
     now: () => (now += 1000),
   });
   const index = new ConversationIndex(storage, { logger: createNullLogger() });
-  storage.setIndexInvalidator((id) => index.invalidate(id));
+  storage.setIndexInvalidator((id, change) => index.invalidate(id, change));
   const app = createApp(createNullLogger(), {
     conversationStorage: storage,
     conversationIndex: index,
@@ -73,6 +73,10 @@ describe('conversation CRUD API (INV-02, INV-03, INV-14)', () => {
     expect(renamed.body.title).toBe('Renamed');
     expect(renamed.body.createdAt).toBe(created.body.createdAt);
     await supertest(app).delete(`/api/conversations/${id}`).expect(204);
+    const rawIndex = JSON.parse(await readFile(storage.paths.indexPath(), 'utf8')) as Array<{
+      id: string;
+    }>;
+    expect(rawIndex.some((entry) => entry.id === id)).toBe(false);
     await supertest(app).get(`/api/conversations/${id}`).expect(404);
     expect((await supertest(app).get('/api/conversations').expect(200)).body).toEqual({
       conversations: [],
@@ -146,6 +150,23 @@ describe('derived index and malformed isolation (INV-10, INV-11)', () => {
     expect(directory).toBe(storage.paths.dataDir);
   });
 
+  it('INV-11: deletion filters an on-disk index even when the writer cache is unloaded', async () => {
+    const { storage } = await fixture();
+    const first = await storage.createConversation();
+    const second = await storage.createConversation();
+    const populated = new ConversationIndex(storage);
+    await populated.rebuild();
+    const unloaded = new ConversationIndex(storage);
+    storage.setIndexInvalidator((id, change) => unloaded.invalidate(id, change));
+
+    await storage.deleteConversation(first.id);
+    const raw = JSON.parse(await readFile(storage.paths.indexPath(), 'utf8')) as Array<{
+      id: string;
+    }>;
+    expect(raw.map((entry) => entry.id)).toEqual([second.id]);
+    expect(await unloaded.list()).toMatchObject([{ id: second.id, malformed: false }]);
+  });
+
   it('INV-10: malformed conversations stay listed, fail reads/mutations, and delete cleanly', async () => {
     const { app, storage, index } = await fixture();
     const first = await supertest(app).post('/api/conversations').send({}).expect(201);
@@ -178,5 +199,20 @@ describe('derived index and malformed isolation (INV-10, INV-11)', () => {
     expect(after.body.conversations).toEqual([
       expect.objectContaining({ id: other, malformed: false }),
     ]);
+  });
+
+  it('INV-10: filesystem failures map to safe INTERNAL rather than CONVERSATION_MALFORMED', async () => {
+    const { app, storage, directory } = await fixture();
+    const created = await supertest(app).post('/api/conversations').send({}).expect(201);
+    const id = created.body.id as string;
+    const canonical = storage.paths.conversationPath(id);
+    await rm(canonical);
+    await mkdir(canonical);
+
+    const response = await supertest(app).get(`/api/conversations/${id}`).expect(500);
+    expect(response.body).toEqual({
+      error: { code: ErrorCode.INTERNAL, message: 'Internal server error' },
+    });
+    expect(JSON.stringify(response.body)).not.toContain(directory);
   });
 });

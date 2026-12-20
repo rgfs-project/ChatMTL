@@ -62,6 +62,15 @@ function frontMatter(overrides: Partial<Conversation> = {}): string {
   return `---\nformatVersion: ${value.formatVersion}\ntitle: ${JSON.stringify(value.title)}\ncreatedAt: ${JSON.stringify(value.createdAt)}\nupdatedAt: ${JSON.stringify(value.updatedAt)}\n---\n`;
 }
 
+function expectRoundTrip(original: Conversation): string {
+  const serialized = serializeConversation(original);
+  const parsed = parseConversation(serialized);
+  if (!parsed.ok) throw new Error(`Expected valid canonical Markdown: ${parsed.reason}`);
+  expect(parsed.value).toEqual(original);
+  expect(serializeConversation(parsed.value)).toBe(serialized);
+  return serialized;
+}
+
 describe('conversation format v1 (INV-09)', () => {
   it('INV-09: round-trips every block type and every attribute', () => {
     const original = allBlocks();
@@ -124,6 +133,53 @@ describe('conversation format v1 (INV-09)', () => {
     );
   });
 
+  it('INV-09: exhaustively round-trips small valid bodies containing CR runs', () => {
+    const alphabet = ['a', '\n', '\r', ' '];
+    let checked = 0;
+    const visit = (body: string, remaining: number): void => {
+      if (validateCanonicalBody(body)) {
+        const original = conversation([{ type: 'user', id: USER_ID, body }]);
+        const serialized = serializeConversation(original);
+        const parsed = parseConversation(serialized);
+        if (!parsed.ok || JSON.stringify(parsed.value) !== JSON.stringify(original)) {
+          throw new Error(`CR exhaustive round-trip failed for ${JSON.stringify(body)}`);
+        }
+        expect(serializeConversation(parsed.value)).toBe(serialized);
+        checked += 1;
+      }
+      if (remaining === 0) return;
+      for (const character of alphabet) visit(body + character, remaining - 1);
+    };
+
+    visit('', 6);
+    expect(checked).toBe(2341);
+  }, 30_000);
+
+  it('INV-09: property-based CR-heavy valid models round-trip across multiple messages', () => {
+    const body = fc
+      .array(fc.constantFrom('a', '\r', '\n', ' ', '\\'), { maxLength: 32 })
+      .map((characters) => characters.join(''))
+      .filter(validateCanonicalBody);
+    const bodies = fc.array(body, { minLength: 1, maxLength: 3 });
+    const ids = [USER_ID, ID, ASSISTANT_ID] as const;
+
+    fc.assert(
+      fc.property(bodies, (values) => {
+        const original = conversation(
+          values.map((value, index) => ({ type: 'user', id: ids[index]!, body: value })),
+        );
+        const serialized = serializeConversation(original);
+        const parsed = parseConversation(serialized);
+        return (
+          parsed.ok &&
+          JSON.stringify(parsed.value) === JSON.stringify(original) &&
+          serializeConversation(parsed.value) === serialized
+        );
+      }),
+      { numRuns: 300 },
+    );
+  });
+
   it('INV-09: preserves legacy escaped unpaired surrogates in provider and model', () => {
     const original = conversation([
       {
@@ -153,6 +209,46 @@ describe('conversation format v1 (INV-09)', () => {
     expect(parseConversation(`${frontMatter()}\n<!-- cc:user id=${USER_ID} -->\na\r\n`).ok).toBe(
       true,
     );
+  });
+
+  it('INV-09: stuffs framing CR and preserves internal CR runs across multiple messages', () => {
+    const original = conversation([
+      { type: 'user', id: USER_ID, body: 'first\r' },
+      { type: 'user', id: ID, body: 'second\r\r' },
+      { type: 'user', id: ASSISTANT_ID, body: 'internal\r\rtext\nend\r' },
+    ]);
+
+    const serialized = expectRoundTrip(original);
+    expect(serialized).toContain('first\r\r\n\n<!-- cc:user');
+    expect(serialized).toContain('second\r\r\r\n\n<!-- cc:user');
+    expect(serialized).toContain('internal\r\rtext\nend\r\r\n');
+  });
+
+  it('INV-09: round-trips delimiter-like lines adjacent to CR content', () => {
+    const original = conversation([
+      { type: 'user', id: USER_ID, body: '<!-- cc:user id=x -->\r' },
+      { type: 'user', id: ID, body: '\\<!-- cc:tool\r\r' },
+      { type: 'user', id: ASSISTANT_ID, body: '\\\\  <!-- cc:reasoning\rmore' },
+    ]);
+
+    const serialized = expectRoundTrip(original);
+    expect(serialized).toContain('\\<!-- cc:user id=x -->\r\r\n\n');
+    expect(serialized).toContain('\\\\<!-- cc:tool\r\r\r\n');
+  });
+
+  it('INV-09: keeps raw CRLF normalization distinct from decoder CR stuffing', () => {
+    const delimiter = `<!-- cc:user id=${USER_ID} -->`;
+    const raw = parseConversation(`${frontMatter()}\n${delimiter}\na\r\nb\r\n`);
+    expect(raw.ok).toBe(true);
+    if (raw.ok) expect(raw.value.messages[0]?.body).toBe('a\nb');
+
+    const stuffedSource = `${frontMatter()}\n${delimiter}\na\r\r\n`;
+    const stuffed = parseConversation(stuffedSource);
+    expect(stuffed.ok).toBe(true);
+    if (stuffed.ok) {
+      expect(stuffed.value.messages[0]?.body).toBe('a\r');
+      expect(serializeConversation(stuffed.value)).toBe(stuffedSource);
+    }
   });
 
   it('INV-09: escapes delimiter-like body lines with exactly one backslash', () => {
@@ -209,9 +305,14 @@ describe('canonical body normalization', () => {
     'rejects unpaired user/assistant body surrogates independently of attributes: %j',
     (body) => {
       expect(() => normalizeCanonicalBody(body)).toThrow(/surrogate/i);
-      expect(
-        parseConversation(`${frontMatter()}\n<!-- cc:user id=${USER_ID} -->\n${body}\n`).ok,
-      ).toBe(false);
+      for (const delimiter of [
+        `<!-- cc:user id=${USER_ID} -->`,
+        `<!-- cc:assistant id=${ASSISTANT_ID} status=complete -->`,
+      ]) {
+        const result = parseConversation(`${frontMatter()}\n${delimiter}\n${body}\n`);
+        expect(result.ok).toBe(false);
+        if (!result.ok) expect(result.reason).toMatch(/Unicode-scalar/);
+      }
     },
   );
 

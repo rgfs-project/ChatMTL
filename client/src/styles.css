@@ -304,6 +304,54 @@ textarea:disabled {
   background: transparent;
 }
 
+.conversation-panel {
+  display: grid;
+  grid-template-columns: minmax(12rem, 18rem) minmax(0, 1fr);
+  gap: var(--space-4);
+  margin-block: var(--space-4);
+}
+
+.conversation-sidebar ul {
+  display: grid;
+  gap: var(--space-2);
+  padding: 0;
+  list-style: none;
+}
+
+.conversation-sidebar li,
+.conversation-actions,
+.composer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: center;
+}
+
+.conversation-main {
+  min-width: 0;
+}
+
+.conversation-actions {
+  margin-block-end: var(--space-3);
+}
+
+.conversation-actions input {
+  min-height: 44px;
+  flex: 1 1 12rem;
+}
+
+.tool-message {
+  padding: var(--space-3);
+  background: var(--color-surface);
+  border-radius: var(--radius);
+}
+
+@media (max-width: 700px) {
+  .conversation-panel {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (max-width: 520px) {
   .page {
     padding: var(--space-4) var(--space-3);

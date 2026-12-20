@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 
 import { createConversationSummary, type ConversationSummary } from '@shared/conversation';
+import { isConversationSummary } from '@shared/conversation-guards';
 import { parseFrontMatter, type FrontMatter } from '@shared/conversation-format';
 
 import type { Logger } from '../logger';
@@ -68,17 +69,53 @@ export class ConversationIndex {
   }
 
   /** Called by storage after a canonical mutation; never reads canonical data. */
-  async invalidate(conversationId: string | null): Promise<void> {
+  async invalidate(
+    conversationId: string | null,
+    change: 'changed' | 'deleted' = 'changed',
+  ): Promise<void> {
     this.dirty = true;
     this.revision += 1;
     if (conversationId !== null) this.cache.delete(conversationId);
     await ConversationIndex.writeQueues.runExclusive(this.queueKey, async () => {
       await atomicWriteFile(this.storage.paths, this.storage.paths.dirtyMarkerPath(), 'dirty\n');
+      if (change === 'deleted') {
+        // Remove the id from the derived file even if this instance has not
+        // loaded its cache yet. The dirty marker still forces a canonical
+        // rebuild on the next read; unrelated malformed derived entries are
+        // never treated as canonical evidence.
+        let remaining: ConversationSummary[];
+        if (this.loaded) {
+          remaining = [...this.cache.values()].map(createConversationSummary);
+        } else {
+          try {
+            const raw = await readFile(this.storage.paths.indexPath(), 'utf8');
+            const parsed: unknown = JSON.parse(raw);
+            remaining = Array.isArray(parsed)
+              ? parsed
+                  .filter(isConversationSummary)
+                  .filter((entry) => entry.id !== conversationId)
+                  .map(createConversationSummary)
+              : [];
+          } catch (error) {
+            if ((error as { code?: unknown })?.code === 'ENOENT') remaining = [];
+            else if (error instanceof SyntaxError) remaining = [];
+            else throw error;
+          }
+        }
+        await atomicWriteFile(
+          this.storage.paths,
+          this.storage.paths.indexPath(),
+          `${JSON.stringify(remaining, null, 2)}\n`,
+        );
+      }
     });
   }
 
-  async markDirty(conversationId: string | null = null): Promise<void> {
-    return this.invalidate(conversationId);
+  async markDirty(
+    conversationId: string | null = null,
+    change: 'changed' | 'deleted' = 'changed',
+  ): Promise<void> {
+    return this.invalidate(conversationId, change);
   }
 
   initialize(): Promise<void> {

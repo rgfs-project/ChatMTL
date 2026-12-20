@@ -4,11 +4,13 @@ import {
   isGenerationDelta,
   isGenerationSnapshot,
   isModelsResponse,
+  isPersistentGenerationCreated,
   type GenerationCreated,
   type GenerationDelta,
   type GenerationMessage,
   type GenerationSnapshot,
   type ModelsResponse,
+  type PersistentGenerationCreated,
 } from '@shared/generation';
 
 import { isAbortError } from './health';
@@ -16,12 +18,19 @@ import { isAbortError } from './health';
 export class GenerationHttpError extends Error {
   readonly status: number;
   readonly code: string | null;
+  readonly details: Record<string, unknown> | null;
 
-  constructor(status: number, message: string, code: string | null = null) {
+  constructor(
+    status: number,
+    message: string,
+    code: string | null = null,
+    details: Record<string, unknown> | null = null,
+  ) {
     super(message);
     this.name = 'GenerationHttpError';
     this.status = status;
     this.code = code;
+    this.details = details;
   }
 }
 
@@ -42,14 +51,18 @@ export class GenerationResponseError extends Error {
 async function errorFromResponse(response: Response): Promise<GenerationHttpError> {
   let message = `The server returned HTTP ${response.status}.`;
   let code: string | null = null;
+  let details: Record<string, unknown> | null = null;
   try {
     const body = (await response.json()) as ApiErrorBody;
     if (typeof body.error?.message === 'string') message = body.error.message;
     if (typeof body.error?.code === 'string') code = body.error.code;
+    if (typeof body.error?.details === 'object' && body.error.details !== null) {
+      details = body.error.details;
+    }
   } catch {
     // Keep the status-based safe message for a non-JSON error response.
   }
-  return new GenerationHttpError(response.status, message, code);
+  return new GenerationHttpError(response.status, message, code, details);
 }
 
 async function responseJson(response: Response): Promise<unknown> {
@@ -103,6 +116,29 @@ export async function startGeneration(
   if (!isGenerationCreated(body)) throw new GenerationResponseError();
   return body;
 }
+
+export async function startPersistentGeneration(
+  conversationId: string,
+  model: string,
+  content: string,
+  signal?: AbortSignal,
+): Promise<PersistentGenerationCreated> {
+  const response = await fetchJson(
+    '/api/generations',
+    {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conversationId, model, content }),
+    },
+    signal,
+  );
+  if (!response.ok) throw await errorFromResponse(response);
+  const body = await responseJson(response);
+  if (!isPersistentGenerationCreated(body)) throw new GenerationResponseError();
+  return body;
+}
+
+export const startConversationGeneration = startPersistentGeneration;
 
 export async function fetchGeneration(
   generationId: string,

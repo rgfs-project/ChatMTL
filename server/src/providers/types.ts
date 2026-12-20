@@ -7,6 +7,21 @@ export interface ProviderChatRequest {
   model: string;
   messages: GenerationMessage[];
   maxOutputTokens: number;
+  /** Armed by the server under the conversation dispatch lock. */
+  signal?: AbortSignal;
+}
+
+/** Exact Phase 3 llama.cpp request body used for fallback budget accounting. */
+export function serializeProviderChatRequest(request: ProviderChatRequest): string {
+  return JSON.stringify({
+    model: request.model,
+    messages: request.messages.map((message) => ({
+      role: message.role,
+      content: message.content,
+    })),
+    stream: true,
+    max_tokens: request.maxOutputTokens,
+  });
 }
 
 export interface ProviderStreamCallbacks {
