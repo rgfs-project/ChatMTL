@@ -24,6 +24,7 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "probe:provider": "node --import tsx scripts/probe-provider.ts",
+    "index:rebuild": "node --import tsx scripts/rebuild-index.ts",
     "verify:generation": "node --import tsx scripts/verify-generation.ts",
     "verify": "node scripts/verify.mjs && npm run verify:generation && node scripts/verify-dev-server.mjs"
   },

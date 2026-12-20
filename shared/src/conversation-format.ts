@@ -671,7 +671,7 @@ function blockFromDelimiter(delimiter: ParsedDelimiter, body: string): Conversat
   }
 }
 
-interface FrontMatter {
+export interface FrontMatter {
   title: string;
   createdAt: string;
   updatedAt: string;
@@ -681,7 +681,7 @@ function frontMatterError(reason: string): never {
   throw new ConversationFormatError(reason);
 }
 
-function parseFrontMatter(source: string): FrontMatter {
+export function parseFrontMatter(source: string): FrontMatter {
   let document: ReturnType<typeof parseDocument>;
   try {
     document = parseDocument(source, { schema: 'core', uniqueKeys: false, strict: true });

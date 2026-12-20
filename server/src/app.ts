@@ -1,11 +1,14 @@
 import express, { type Express } from 'express';
 
+import { ConversationIndex } from './conversations/conversation-index';
 import { GenerationManager, type GenerationManagerOptions } from './generations/generation-manager';
 import type { Logger } from './logger';
 import { createErrorHandler } from './middleware/error-handler';
 import { notFoundHandler } from './middleware/not-found';
 import type { Provider } from './providers/types';
+import { createConversationRouter } from './routes/conversations';
 import { createGenerationRouter } from './routes/generations';
+import type { ConversationStorage } from './storage/conversation-storage';
 import { createHealthRouter } from './routes/health';
 import { rejectUnparsedBody } from './validation';
 
@@ -17,6 +20,8 @@ export interface AppOptions {
   generationManager?: GenerationManager;
   generationOptions?: Omit<GenerationManagerOptions, 'provider' | 'logger'>;
   heartbeatMs?: number;
+  conversationStorage?: ConversationStorage;
+  conversationIndex?: ConversationIndex;
 }
 
 /**
@@ -34,13 +39,25 @@ export function createApp(logger: Logger, options: AppOptions = {}): Express {
       ...options.generationOptions,
       logger,
     });
+  const conversationIndex = options.conversationStorage
+    ? (options.conversationIndex ?? new ConversationIndex(options.conversationStorage, { logger }))
+    : undefined;
+  if (options.conversationStorage && conversationIndex) {
+    options.conversationStorage.setIndexInvalidator((id) => conversationIndex.invalidate(id));
+  }
 
   app.disable('x-powered-by');
   app.use(express.json({ limit: JSON_BODY_LIMIT }));
   app.use(rejectUnparsedBody());
 
   app.use('/api', createHealthRouter());
+  if (options.conversationStorage && conversationIndex) {
+    app.use('/api', createConversationRouter(options.conversationStorage, conversationIndex));
+  }
   app.use('/api', createGenerationRouter(manager, { heartbeatMs: options.heartbeatMs }));
+
+  app.locals.conversationStorage = options.conversationStorage;
+  app.locals.conversationIndex = conversationIndex;
 
   app.use(notFoundHandler);
   app.use(createErrorHandler(logger));

@@ -143,7 +143,7 @@ export class ConversationStorage {
   private readonly now: () => number;
   private readonly idFactory: () => string;
   private readonly startedAt: number;
-  private readonly onIndexInvalidate: ConversationStorageOptions['onIndexInvalidate'];
+  private onIndexInvalidate: ConversationStorageOptions['onIndexInvalidate'];
   private readonly onDeletionMark: ConversationStorageOptions['onDeletionMark'];
   private readonly autoTitleDisabled = new Set<string>();
   private initialization: Promise<void> | null = null;
@@ -162,6 +162,11 @@ export class ConversationStorage {
     this.startedAt = options.startedAt ?? this.now();
     this.onIndexInvalidate = options.onIndexInvalidate;
     this.onDeletionMark = options.onDeletionMark;
+  }
+
+  /** Attach the derived index without making canonical storage depend on it. */
+  setIndexInvalidator(invalidator: ConversationStorageOptions['onIndexInvalidate']): void {
+    this.onIndexInvalidate = invalidator;
   }
 
   /** Initializes once; every public operation waits for this before requests. */
