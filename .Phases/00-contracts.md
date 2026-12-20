@@ -90,7 +90,7 @@ The first photo shows…
 ### 3.2 Encoding and line endings
 
 - UTF-8. A leading BOM is accepted and dropped. The serializer never emits a BOM.
-- The parser accepts LF and CRLF (and mixed), normalizing CRLF → LF. A lone CR is content. The serializer emits LF only.
+- The parser accepts LF and CRLF (and mixed), normalizing CRLF → LF. A lone CR is content. The serializer uses LF for every framing line ending; CR content is preserved with the exact serialization-only CR stuffing rule in §3.5.
 
 ### 3.3 Front matter
 
@@ -100,7 +100,7 @@ The first photo shows…
 - `formatVersion` must be the integer `1`. Any other value → malformed. There is no implicit migration.
 - `title`: string, 1–200 characters, no line breaks. The serializer emits it as a double-quoted, JSON-escaped string.
 - `createdAt` / `updatedAt`: strings in `YYYY-MM-DDTHH:mm:ss.sssZ` (UTC). The serializer emits them quoted.
-- `createdAt` is immutable after creation. `updatedAt` is owned by storage and set on every canonical mutation. Client-supplied values are ignored.
+- `createdAt` is immutable after creation. `updatedAt` is owned by storage and set on every canonical mutation. Storage owns both values; API request schemas explicitly reject client-supplied `createdAt` or `updatedAt` rather than ignoring them.
 - **Title origin**: new conversations are titled `"New conversation"`. After the first completed assistant reply, the title becomes the first user message truncated to 60 characters at a word boundary. Rename through the API sets it explicitly and disables auto-titling for that conversation. (No LLM-generated titles in v1.)
 
 ### 3.4 Delimiter grammar
@@ -153,7 +153,7 @@ Attribute rules. Anything else (unknown key, duplicate key, key not allowed for 
   3. For each content character (including a space, tab, or lone CR): if `seenContent` is true, emit `pendingBreaks` and clear it; otherwise clear any leading `pendingBreaks` and set `seenContent = true`. Then emit the character. Thus a later nonempty line **flushes the buffered breaks as internal content**, while whitespace-only lines count as content.
   4. At terminal, discard `pendingBreaks` only while it is still trailing. Consequently `a\n` and `a\n\n` become `a`, but deltas `a` → trailing breaks → `b` produce `a\n\nb`; internal empty lines are never removed.
   5. The same normalized model feeds live DTOs, WAL payloads, native tool results, recovery, and Markdown. Raw provider wire bytes are not the persistence unit; INV-21 applies to canonical-model UTF-8 bytes.
-- The parser accepts LF/CRLF/mixed input, normalizes CRLF → LF, and strips leading/trailing empty lines. The serializer emits `delimiter\n` + body + `\n\n` between messages, with the file ending in exactly one `\n`. A leading file BOM is accepted/dropped under §3.2 and is not a body-normalization rule.
+- The parser accepts LF/CRLF/mixed input, normalizes CRLF → LF, and strips leading/trailing empty lines. For each serialized body plus its framing separator, the serializer applies **CR stuffing**: replace every `\r\n` with `\r\r\n` (equivalently, insert one extra `\r` before every `\n` immediately preceded by `\r`). It emits `delimiter\n` + the stuffed body/framing, using `\n\n` between messages and exactly one final `\n`; all framing line endings remain LF. The parser's global CRLF → LF normalization removes exactly one CR from each stuffed pair and decodes the original CR content. This stuffing is serialization-only: it does not change the valid canonical body model or raw-input normalization. A leading file BOM is accepted/dropped under §3.2 and is not a body-normalization rule.
 - **Escaping.** If a content line matches `^\\*[ \t]*<!--[ \t]*cc:` (optional backslashes, then something delimiter-like), the serializer prefixes it with one `\`. When parsing, a line matching `^\\+[ \t]*<!--[ \t]*cc:` has exactly one leading `\` removed and is treated as content. This round-trips for any number of pre-existing backslashes and does not change the canonical body model.
 - Text before the first delimiter (other than blank lines) → malformed.
 - A file with valid front matter and no delimiters is a valid zero-message conversation.
