@@ -515,16 +515,20 @@ describe('LlamaCppProvider', () => {
   });
 
   /**
-   * Builds a provider whose upstream answers with ONE coalesced read (a single
-   * enqueued chunk) and then holds the stream open, so buffer-bound behavior
-   * is deterministic instead of depending on TCP segmentation. `onCancel`
-   * fires only if the client cancels the upstream reader.
+   * Builds a provider whose upstream answers with the given chunks (one read
+   * per chunk) and then either closes (EOF) or holds the stream open.
+   * `onCancel` fires only if the client cancels the upstream reader.
    */
-  function singleReadProvider(chunk: Uint8Array, onCancel: () => void): LlamaCppProvider {
+  function chunkedProvider(
+    chunks: readonly Uint8Array[],
+    onCancel: () => void,
+    options: { close?: boolean } = {},
+  ): LlamaCppProvider {
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
-        controller.enqueue(chunk);
-        // Held open: only client-side cancellation can close it.
+        for (const chunk of chunks) controller.enqueue(chunk);
+        if (options.close === true) controller.close();
+        // Otherwise held open: only client-side cancellation can close it.
       },
       cancel: onCancel,
     });
@@ -538,6 +542,31 @@ describe('LlamaCppProvider', () => {
       maxOutputTokens: 10,
       fetchImpl,
     });
+  }
+
+  function singleReadProvider(chunk: Uint8Array, onCancel: () => void): LlamaCppProvider {
+    return chunkedProvider([chunk], onCancel);
+  }
+
+  /** Terminal chunk JSON padded with ASCII content to an exact byte length. */
+  function terminalJsonOfLength(targetBytes: number): string {
+    const base = JSON.stringify(chatChunk({ content: '' }, 'stop')).length;
+    const json = JSON.stringify(chatChunk({ content: 'x'.repeat(targetBytes - base) }, 'stop'));
+    if (json.length !== targetBytes) throw new Error('terminal padding math wrong');
+    return json;
+  }
+
+  /** Chunks of repeated empty CRLF data lines (`data:\r\n`), one read per chunk. */
+  function emptyCrlfDataLineChunks(totalLines: number, linesPerChunk = 1000): Uint8Array[] {
+    const encoder = new TextEncoder();
+    const chunks: Uint8Array[] = [];
+    let remaining = totalLines;
+    while (remaining > 0) {
+      const count = Math.min(linesPerChunk, remaining);
+      chunks.push(encoder.encode('data:\r\n'.repeat(count)));
+      remaining -= count;
+    }
+    return chunks;
   }
 
   function streamRequest(requestId: string) {
@@ -681,5 +710,177 @@ describe('LlamaCppProvider', () => {
       code: ErrorCode.PROVIDER_ERROR,
     });
     expect(upstreamCancelled).toBe(true);
+  });
+
+  it('honors the cumulative data-event cap at the exact CRLF wire-byte boundary across reads', async () => {
+    // 499,000 empty CRLF data lines (2 wire bytes of data payload each) plus a
+    // terminal data line padded so the cumulative data payload lands on
+    // exactly 1,000,000 wire bytes: the cap (strictly greater) must not trip
+    // and the terminal must be honored. Each read stays far under the
+    // per-batch complete-line cap, isolating the cumulative data-event cap.
+    const CAP = 1_000_000;
+    const emptyLines = 499_000;
+    const terminalJson = terminalJsonOfLength(CAP - emptyLines * 2 - 2);
+    const chunks = [
+      ...emptyCrlfDataLineChunks(emptyLines),
+      new TextEncoder().encode(`data: ${terminalJson}\r\n\r\n`),
+    ];
+    let upstreamCancelled = false;
+    const injected = chunkedProvider(chunks, () => {
+      upstreamCancelled = true;
+    });
+    const { request } = streamRequest('crlf-data-boundary');
+    let content = '';
+    await injected.streamChat(request, {
+      onContent: (delta) => {
+        content += delta;
+      },
+      onReasoning: () => undefined,
+    });
+
+    expect(content.length).toBeGreaterThan(0);
+    expect(upstreamCancelled).toBe(true);
+  }, 30_000);
+
+  it('trips the cumulative data-event cap one empty CRLF line past the wire-byte boundary', async () => {
+    // One more empty CRLF data line than the boundary run: the cumulative data
+    // payload reaches 1,000,002 wire bytes at the terminal line and must trip.
+    const CAP = 1_000_000;
+    const emptyLines = 499_001;
+    const terminalJson = terminalJsonOfLength(CAP - 499_000 * 2 - 2);
+    const chunks = [
+      ...emptyCrlfDataLineChunks(emptyLines),
+      new TextEncoder().encode(`data: ${terminalJson}\r\n\r\n`),
+    ];
+    let upstreamCancelled = false;
+    const injected = chunkedProvider(chunks, () => {
+      upstreamCancelled = true;
+    });
+    const { request, callbacks } = streamRequest('crlf-data-just-over');
+
+    await expect(injected.streamChat(request, callbacks)).rejects.toMatchObject({
+      code: ErrorCode.PROVIDER_ERROR,
+    });
+    expect(upstreamCancelled).toBe(true);
+  }, 30_000);
+
+  it('accounts CRLF comment lines at the exact complete-line wire-byte boundary', async () => {
+    const CAP = 1_000_000;
+    const encoder = new TextEncoder();
+    const terminal = `data: ${JSON.stringify(chatChunk({ content: 'hi' }, 'stop'))}\n\n`;
+
+    // Boundary: comment content of CAP-2 bytes + CRLF = exactly CAP wire bytes
+    // in its own read: not over the cap, and the later terminal is honored.
+    let cancelledBoundary = false;
+    const boundary = chunkedProvider(
+      [encoder.encode(`:${'x'.repeat(CAP - 3)}\r\n`), encoder.encode(terminal)],
+      () => {
+        cancelledBoundary = true;
+      },
+    );
+    const { request } = streamRequest('crlf-comment-boundary');
+    let content = '';
+    await boundary.streamChat(request, {
+      onContent: (delta) => {
+        content += delta;
+      },
+      onReasoning: () => undefined,
+    });
+    expect(content).toBe('hi');
+    expect(cancelledBoundary).toBe(true);
+
+    // Just over: one more content byte -> CAP+1 wire bytes -> rejected.
+    let cancelledOver = false;
+    const over = chunkedProvider(
+      [encoder.encode(`:${'x'.repeat(CAP - 2)}\r\n`), encoder.encode(terminal)],
+      () => {
+        cancelledOver = true;
+      },
+    );
+    const { request: overRequest, callbacks } = streamRequest('crlf-comment-over');
+    await expect(over.streamChat(overRequest, callbacks)).rejects.toMatchObject({
+      code: ErrorCode.PROVIDER_ERROR,
+    });
+    expect(cancelledOver).toBe(true);
+  });
+
+  it('accounts CRLF non-data field lines at the exact complete-line wire-byte boundary', async () => {
+    const CAP = 1_000_000;
+    const encoder = new TextEncoder();
+    const terminal = `data: ${JSON.stringify(chatChunk({ content: 'hi' }, 'stop'))}\n\n`;
+
+    // Boundary: 'event: ' (7 bytes) + CAP-9 content bytes + CRLF = CAP wire bytes.
+    let cancelledBoundary = false;
+    const boundary = chunkedProvider(
+      [encoder.encode(`event: ${'x'.repeat(CAP - 9)}\r\n`), encoder.encode(terminal)],
+      () => {
+        cancelledBoundary = true;
+      },
+    );
+    const { request } = streamRequest('crlf-field-boundary');
+    let content = '';
+    await boundary.streamChat(request, {
+      onContent: (delta) => {
+        content += delta;
+      },
+      onReasoning: () => undefined,
+    });
+    expect(content).toBe('hi');
+    expect(cancelledBoundary).toBe(true);
+
+    // Just over: CAP+1 wire bytes -> rejected.
+    let cancelledOver = false;
+    const over = chunkedProvider(
+      [encoder.encode(`event: ${'x'.repeat(CAP - 8)}\r\n`), encoder.encode(terminal)],
+      () => {
+        cancelledOver = true;
+      },
+    );
+    const { request: overRequest, callbacks } = streamRequest('crlf-field-over');
+    await expect(over.streamChat(overRequest, callbacks)).rejects.toMatchObject({
+      code: ErrorCode.PROVIDER_ERROR,
+    });
+    expect(cancelledOver).toBe(true);
+  });
+
+  it('honors a valid terminal line exactly at the cap with no trailing LF at EOF', async () => {
+    // The unterminated EOF line's wire bytes are exactly CAP: zero terminator
+    // bytes may be added, so the terminal must be honored rather than rejected
+    // by a phantom newline byte.
+    const CAP = 1_000_000;
+    const line = `data: ${terminalJsonOfLength(CAP - 6)}`;
+    let upstreamCancelled = false;
+    const injected = chunkedProvider(
+      [new TextEncoder().encode(line)],
+      () => {
+        upstreamCancelled = true;
+      },
+      { close: true },
+    );
+    const { request } = streamRequest('eof-terminal-boundary');
+    let content = '';
+    await injected.streamChat(request, {
+      onContent: (delta) => {
+        content += delta;
+      },
+      onReasoning: () => undefined,
+    });
+
+    expect(content.length).toBeGreaterThan(0);
+    // EOF already closed the stream, so no reader cancel is expected.
+    expect(upstreamCancelled).toBe(false);
+  });
+
+  it('rejects a terminal line one wire byte over the cap at EOF', async () => {
+    const CAP = 1_000_000;
+    const line = `data: ${terminalJsonOfLength(CAP - 5)}`;
+    const injected = chunkedProvider([new TextEncoder().encode(line)], () => undefined, {
+      close: true,
+    });
+    const { request, callbacks } = streamRequest('eof-terminal-over');
+
+    await expect(injected.streamChat(request, callbacks)).rejects.toMatchObject({
+      code: ErrorCode.PROVIDER_ERROR,
+    });
   });
 });

@@ -224,13 +224,18 @@ async function consumeProviderSse(
     return onData(data);
   };
 
-  const consumeLine = (line: string): boolean => {
-    // Account every complete line BEFORE handling or discarding it —
-    // comments, event:/id:/retry:/unknown fields, and blank separators
-    // included — so an oversized non-data line cannot bypass the cap, and a
-    // later valid terminal cannot retroactively clean an earlier oversized
-    // line. All accounting is in UTF-8 wire bytes (+1 for the newline).
-    parsedBytes += wireBytes(line) + 1;
+  const consumeLine = (line: string, terminatorBytes: number): boolean => {
+    // `line` is the complete line content WITHOUT its terminator;
+    // terminatorBytes is that terminator's actual wire length: 2 for CRLF,
+    // 1 for LF, 0 for an unterminated EOF line. Account every complete line
+    // BEFORE handling or discarding it — comments, event:/id:/retry:/
+    // unknown fields, and blank separators included — so an oversized
+    // non-data line cannot bypass the cap, and a later valid terminal cannot
+    // retroactively clean an earlier oversized line. Only bytes after an
+    // already honored terminal event are exempt. All accounting is in UTF-8
+    // wire bytes and includes the exact terminator length, so CRLF lines
+    // count 2 terminator bytes and an EOF line counts 0 (no phantom byte).
+    parsedBytes += wireBytes(line) + terminatorBytes;
     if (parsedBytes > MAX_PROVIDER_EVENT_BYTES) {
       throw new ProviderError(ErrorCode.PROVIDER_ERROR);
     }
@@ -241,7 +246,7 @@ async function consumeProviderSse(
       let value = normalized.slice(5);
       if (value.startsWith(' ')) value = value.slice(1);
       dataLines.push(value);
-      dataSize += wireBytes(value) + 1;
+      dataSize += wireBytes(value) + terminatorBytes;
       if (dataSize > MAX_PROVIDER_EVENT_BYTES) {
         throw new ProviderError(ErrorCode.PROVIDER_ERROR);
       }
@@ -256,14 +261,18 @@ async function consumeProviderSse(
     parsedBytes = 0;
     let newlineIndex: number;
     while ((newlineIndex = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, newlineIndex);
+      const raw = buffer.slice(0, newlineIndex);
       buffer = buffer.slice(newlineIndex + 1);
-      if (consumeLine(line)) return true;
+      // A trailing \r belongs to the terminator, not the line content:
+      // CRLF counts 2 terminator bytes, LF counts 1.
+      const crlf = raw.endsWith('\r');
+      if (consumeLine(crlf ? raw.slice(0, -1) : raw, crlf ? 2 : 1)) return true;
     }
     if (final && buffer.length > 0) {
       const line = buffer;
       buffer = '';
-      if (consumeLine(line)) return true;
+      // Unterminated EOF line: zero terminator bytes are added.
+      if (consumeLine(line, 0)) return true;
     }
     if (final && dataLines.length > 0) return dispatch();
     return false;
