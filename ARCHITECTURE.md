@@ -4,8 +4,8 @@
 
 ## Status
 
-**Current phase**: Phase 1 — Foundation (complete)
-**Next phase**: Phase 2 — LLM integration (llama.cpp chat)
+**Current phase**: Phase 2 — llama.cpp chat and SSE observation (complete)
+**Next phase**: Phase 3 — Canonical Markdown persistence
 
 ---
 
@@ -70,7 +70,7 @@ See contracts §3 for the complete specification.
 - Canonical error contract
 - Cross-user access → 404
 
-**Status**: Established in Phase 1
+**Status**: Established in Phase 1; extended for provider/generation routes in Phase 2
 
 Phase 1 enforcement points:
 
@@ -101,15 +101,67 @@ Phase 1 enforcement points:
   binds loopback only; graceful SIGINT/SIGTERM shutdown in
   `server/src/shutdown.ts`.
 
+Phase 2 enforcement points:
+
+- **Strict generation input** — `server/src/routes/generations.ts` uses strict
+  Zod objects for `{ model, messages }`, nested message roles/content, and the
+  empty cancel body. Unknown fields are rejected before provider discovery or
+  generation starts.
+- **Explicit safe DTOs** — `shared/src/generation.ts` defines model, created,
+  snapshot, and delta DTOs plus runtime guards. Routes rebuild responses
+  field-by-field; upstream model fields, request messages, credentials, raw
+  chunks, and upstream error bodies are never serialized.
+- **Normalized failures** — `server/src/providers/errors.ts` and
+  `server/src/errors/app-error.ts` map only `PROVIDER_UNAVAILABLE` (502),
+  `PROVIDER_ERROR` (502), `PROVIDER_TIMEOUT` (504), `MODEL_NOT_FOUND` (400),
+  and `GENERATION_NOT_FOUND` (404), with fixed safe messages and no details.
+- **SSE convention** — `server/src/routes/generations.ts` sets the required
+  headers, removes content encoding, emits numeric monotonically increasing
+  per-generation ids, and sends `: ping` comments at a configurable interval
+  no greater than 15 seconds. Event names are `snapshot`, `content`,
+  `reasoning`, and `terminal`.
+
 See contracts §5 for details.
 
 ---
 
 ## Generation Lifecycle
 
-**Status**: N/A until Phase 2
+**Status**: Implemented in memory in Phase 2; persistence/checkpoints/replay are Phase 3/6 work
 
-States: `pending → streaming → (completed | cancelled | failed | timed_out | interrupted)`
+States: `pending → streaming → (completed | cancelled | failed | timed_out)`.
+`interrupted` remains reserved for the Phase 6 restart policy.
+
+- `server/src/generations/generation-manager.ts` mints both ids at `POST`,
+  validates the requested model against a fresh discovered list, re-checks the
+  closed flag after discovery so shutdown cannot strand a pending id, and stores
+  messages, content, reasoning, observers, and timers only in process memory.
+- A single private `transition()` guard owns every state write. Pending can
+  enter streaming; pending/streaming can enter one terminal state; every later
+  transition returns false. Content/reasoning append callbacks require the
+  streaming state, so late chunks after cancellation, completion, failure, or
+  timeout are dropped. Cancel/complete races therefore have exactly one
+  terminal transition and one terminal notification per observer.
+- The provider is called only by the server. Its three-operation interface is
+  `listModels`, `streamChat`, and `cancel`; the generation deadline and the
+  native provider deadline both converge on the same guarded terminal path.
+- `GET /:id` returns a field-by-field snapshot. `POST /:id/cancel` is
+  idempotent. `GET /:id/stream` atomically captures a snapshot and registers an
+  observer, then sends live deltas and the terminal snapshot. A reconnect always
+  receives a fresh snapshot first; Phase 2 does not claim replay or
+  `Last-Event-ID` gap recovery.
+- Observer cleanup on response `close`, `error`, or request `aborted` only
+  unregisters the observer and clears its heartbeat. It never calls cancel
+  (INV-06), so disconnect/reload does not stop upstream work.
+- Terminal records have a TTL timer (default 3,600,000 ms). Retention is capped
+  (default 100), oldest terminal records first. If the cap is reached entirely
+  with active records, the oldest is cancelled through `transition()` and then
+  evicted; this bounded-memory policy is explicit rather than silently leaving
+  unbounded state. New insertion protects the new record during that pass, and
+  evicted/closed records cannot start provider work.
+- Process shutdown explicitly closes the manager and aborts upstream requests;
+  this is distinct from an SSE disconnect. No generation is written to `data/`
+  in Phase 2.
 
 See contracts §4 and Phase 2/6 prompts.
 
@@ -130,19 +182,49 @@ See contracts §6 and Phase 4 prompt.
 
 ## Provider Architecture
 
-**Status**: N/A until Phase 2 (single provider), Phase 5 (multi-provider)
+**Status**: Single server-owned llama.cpp provider implemented in Phase 2; multi-provider/SSRF work remains Phase 5
 
-- Provider abstraction: list models, stream chat, cancel
-- Model key: `(providerId, modelId)`
-- SSRF protection: scheme allowlist, DNS pinning, private IP blocking
+- `server/src/providers/types.ts` deliberately exposes only model listing,
+  chat streaming, and cancellation. `server/src/providers/llama-cpp.ts` uses
+  native Node `fetch`, `Authorization: Bearer …` only on upstream requests, and
+  an incremental SSE parser for OpenAI-compatible chunks.
+- `LLAMA_BASE_URL` is optional so health-only development and verification can
+  boot. When set, `server/src/config.ts` validates HTTP(S), rejects embedded
+  credentials/query/fragment, and resolves `LLAMA_API_KEY`,
+  `PROVIDER_TIMEOUT_MS`, `DEFAULT_CONTEXT_TOKENS`, and `MAX_OUTPUT_TOKENS`.
+  The API key is never included in DTOs, errors, or default logs.
+- Model ids and optional positive context lengths are validated and copied into
+  explicit DTOs. Every generation revalidates its required model against the
+  discovered list; unknown ids produce `MODEL_NOT_FOUND` before chat starts.
+- Content and `reasoning_content` deltas take separate callbacks and remain
+  separate in state, SSE events, snapshots, and the UI. Final usage/timings
+  metadata is accepted but never forwarded as message content. Malformed JSON,
+  invalid chunk shapes/content types, upstream HTTP errors, network failures,
+  and deadlines normalize to safe provider categories without upstream bodies.
+- `scripts/probe-provider.ts` is gated on `LLAMA_BASE_URL` and writes only
+  sanitized shapes/status/metadata to `docs/provider-notes.md`. With no live
+  endpoint configured, every live observation is **UNVERIFIED**. The
+  deterministic in-process HTTP fixture is explicitly test-double evidence,
+  not proof of live chunk, reasoning, context, tokenize, auth, or router
+  behavior. Phase 3 must use the verified live findings or conservative
+  documented fallbacks rather than guessing.
+- Model key remains `(providerId, modelId)` for the Phase 5 multi-provider
+  boundary; Phase 2 has one configured provider and does not scaffold provider
+  persistence, admin configuration, SSRF allowlists, or multiple providers.
 
-See Phase 5 prompt.
+See Phase 5 prompt and `docs/provider-notes.md`.
 
 ---
 
 ## Security
 
-**Status**: N/A until Phase 12
+**Status**: Phase 1–2 baseline implemented; comprehensive hardening remains Phase 12
+
+Phase 2 keeps provider credentials and raw upstream payloads on the server,
+uses explicit browser DTOs and fixed safe errors, validates every generation
+body, and never treats an SSE observer as generation ownership. Authentication,
+CSRF, cross-user isolation, SSRF validation, rate limiting, CSP, and the rest of
+the Phase 12 checklist are not claimed yet.
 
 See Phase 12 prompt for the complete security checklist.
 
@@ -152,39 +234,39 @@ See Phase 12 prompt for the complete security checklist.
 
 Each invariant is enforced in code and covered by at least one test. Tests name the invariant id in their title.
 
-| ID     | Invariant                                             | Phase | Enforcement                                                                                                                              | Test File(s)                                                                                         |
-| ------ | ----------------------------------------------------- | ----- | ---------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| INV-01 | Canonical error contract; unhandled → INTERNAL        | 1     | `shared/src/errors.ts`, `server/src/middleware/error-handler.ts`, `server/src/middleware/not-found.ts`, `server/src/errors/app-error.ts` | `server/src/middleware/error-handler.test.ts`, `server/src/app.test.ts`, `shared/src/errors.test.ts` |
-| INV-02 | Request schema validation; unknown fields rejected    | 1     | `server/src/validation.ts` (`strictObject` + `validateBody`)                                                                             | `server/src/validation.test.ts`                                                                      |
-| INV-03 | Explicit DTOs; no secrets in responses                | 1     | `shared/src/health.ts`, `shared/src/errors.ts` (explicit DTO builders); `server/src/routes/health.ts`                                    | `server/src/routes/health.test.ts`, `shared/src/health.test.ts`, `shared/src/errors.test.ts`         |
-| INV-04 | Provider credentials never reach browser              | 2     | Pending                                                                                                                                  | Pending                                                                                              |
-| INV-05 | Generation reaches exactly one terminal state         | 2     | Pending                                                                                                                                  | Pending                                                                                              |
-| INV-06 | SSE disconnect never cancels generation               | 2     | Pending                                                                                                                                  | Pending                                                                                              |
-| INV-07 | Assistant message written exactly once                | 3     | Pending                                                                                                                                  | Pending                                                                                              |
-| INV-08 | User message durable before 202                       | 3     | Pending                                                                                                                                  | Pending                                                                                              |
-| INV-09 | formatVersion: 1 round-trips exactly                  | 3     | Pending                                                                                                                                  | Pending                                                                                              |
-| INV-10 | Malformed conversations never modified                | 3     | Pending                                                                                                                                  | Pending                                                                                              |
-| INV-11 | Index is derived: deleting it loses nothing           | 3     | Pending                                                                                                                                  | Pending                                                                                              |
-| INV-12 | No request-controlled paths; all inside DATA_DIR      | 3     | Pending                                                                                                                                  | Pending                                                                                              |
-| INV-13 | At most one non-terminal generation per conversation  | 3     | Pending                                                                                                                                  | Pending                                                                                              |
-| INV-14 | Identity from server-side state only                  | 3     | Pending                                                                                                                                  | Pending                                                                                              |
-| INV-15 | Cross-user access → 404                               | 4     | Pending                                                                                                                                  | Pending                                                                                              |
-| INV-16 | CSRF token on state-changing routes                   | 4     | Pending                                                                                                                                  | Pending                                                                                              |
-| INV-17 | Privilege reduction revokes sessions                  | 4     | Pending                                                                                                                                  | Pending                                                                                              |
-| INV-18 | Only validated (providerId, modelId) sent to provider | 5     | Pending                                                                                                                                  | Pending                                                                                              |
-| INV-19 | SSRF validation on every provider request             | 5     | Pending                                                                                                                                  | Pending                                                                                              |
-| INV-20 | SSE replay never silently skips; resync on gap        | 6     | Pending                                                                                                                                  | Pending                                                                                              |
-| INV-21 | Restart finalizes non-terminal generations            | 6     | Pending                                                                                                                                  | Pending                                                                                              |
-| INV-22 | Rendered Markdown never executes script/HTML          | 7     | Pending                                                                                                                                  | Pending                                                                                              |
-| INV-23 | Stale response never overwrites newer state           | 8     | Pending                                                                                                                                  | Pending                                                                                              |
-| INV-24 | Admin auth enforced server-side                       | 9     | Pending                                                                                                                                  | Pending                                                                                              |
-| INV-25 | Secrets are write-only                                | 9     | Pending                                                                                                                                  | Pending                                                                                              |
-| INV-26 | Always at least one active admin                      | 9     | Pending                                                                                                                                  | Pending                                                                                              |
-| INV-27 | Attachment bytes never served as executable           | 11    | Pending                                                                                                                                  | Pending                                                                                              |
-| INV-28 | Attachment paths never derive from filename           | 11    | Pending                                                                                                                                  | Pending                                                                                              |
-| INV-29 | Auth endpoints are rate-limited                       | 4     | Pending                                                                                                                                  | Pending                                                                                              |
-| INV-30 | Focus is managed on route/overlay changes             | 7     | Pending                                                                                                                                  | Pending                                                                                              |
-| INV-31 | Reduced motion fully stops non-essential animation    | 6     | Pending                                                                                                                                  | Pending                                                                                              |
+| ID     | Invariant                                                 | Phase | Enforcement                                                                                                                              | Test File(s)                                                                                                                                                           |
+| ------ | --------------------------------------------------------- | ----- | ---------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| INV-01 | Canonical error contract; unhandled → INTERNAL            | 1     | `shared/src/errors.ts`, `server/src/middleware/error-handler.ts`, `server/src/middleware/not-found.ts`, `server/src/errors/app-error.ts` | `server/src/middleware/error-handler.test.ts`, `server/src/app.test.ts`, `shared/src/errors.test.ts`                                                                   |
+| INV-02 | Request schema validation; unknown fields rejected        | 1     | `server/src/validation.ts`, `server/src/routes/generations.ts` (strict generation/message/cancel schemas)                                | `server/src/validation.test.ts`, `server/src/routes/generations.test.ts`                                                                                               |
+| INV-03 | Explicit DTOs; no secrets in responses                    | 1     | `shared/src/health.ts`, `shared/src/errors.ts`, `shared/src/generation.ts`; explicit route builders                                      | `server/src/routes/health.test.ts`, `server/src/routes/generations.test.ts`, `shared/src/health.test.ts`, `shared/src/errors.test.ts`, `shared/src/generation.test.ts` |
+| INV-04 | Provider credentials and raw payloads never reach browser | 2     | `server/src/providers/llama-cpp.ts`, `errors.ts`, `shared/src/generation.ts`, explicit generation routes                                 | `server/src/providers/llama-cpp.test.ts`, `server/src/routes/generations.test.ts`, `shared/src/generation.test.ts`, `scripts/verify-generation.ts`                     |
+| INV-05 | Generation reaches exactly one terminal state             | 2     | `server/src/generations/generation-manager.ts` single guarded `transition()`; streaming-only append callbacks                            | `server/src/generations/generation-manager.test.ts`, `server/src/routes/generations.test.ts`, `scripts/verify-generation.ts`                                           |
+| INV-06 | SSE disconnect never cancels generation                   | 2     | `server/src/routes/generations.ts` observer-only close cleanup; manager owns cancellation separately                                     | `server/src/generations/generation-manager.test.ts`, `server/src/routes/generations.test.ts`, `scripts/verify-generation.ts`                                           |
+| INV-07 | Assistant message written exactly once                    | 3     | Pending                                                                                                                                  | Pending                                                                                                                                                                |
+| INV-08 | User message durable before 202                           | 3     | Pending                                                                                                                                  | Pending                                                                                                                                                                |
+| INV-09 | formatVersion: 1 round-trips exactly                      | 3     | Pending                                                                                                                                  | Pending                                                                                                                                                                |
+| INV-10 | Malformed conversations never modified                    | 3     | Pending                                                                                                                                  | Pending                                                                                                                                                                |
+| INV-11 | Index is derived: deleting it loses nothing               | 3     | Pending                                                                                                                                  | Pending                                                                                                                                                                |
+| INV-12 | No request-controlled paths; all inside DATA_DIR          | 3     | Pending                                                                                                                                  | Pending                                                                                                                                                                |
+| INV-13 | At most one non-terminal generation per conversation      | 3     | Pending                                                                                                                                  | Pending                                                                                                                                                                |
+| INV-14 | Identity from server-side state only                      | 3     | Pending                                                                                                                                  | Pending                                                                                                                                                                |
+| INV-15 | Cross-user access → 404                                   | 4     | Pending                                                                                                                                  | Pending                                                                                                                                                                |
+| INV-16 | CSRF token on state-changing routes                       | 4     | Pending                                                                                                                                  | Pending                                                                                                                                                                |
+| INV-17 | Privilege reduction revokes sessions                      | 4     | Pending                                                                                                                                  | Pending                                                                                                                                                                |
+| INV-18 | Only validated (providerId, modelId) sent to provider     | 5     | Pending                                                                                                                                  | Pending                                                                                                                                                                |
+| INV-19 | SSRF validation on every provider request                 | 5     | Pending                                                                                                                                  | Pending                                                                                                                                                                |
+| INV-20 | SSE replay never silently skips; resync on gap            | 6     | Pending                                                                                                                                  | Pending                                                                                                                                                                |
+| INV-21 | Restart finalizes non-terminal generations                | 6     | Pending                                                                                                                                  | Pending                                                                                                                                                                |
+| INV-22 | Rendered Markdown never executes script/HTML              | 7     | Pending                                                                                                                                  | Pending                                                                                                                                                                |
+| INV-23 | Stale response never overwrites newer state               | 8     | Pending                                                                                                                                  | Pending                                                                                                                                                                |
+| INV-24 | Admin auth enforced server-side                           | 9     | Pending                                                                                                                                  | Pending                                                                                                                                                                |
+| INV-25 | Secrets are write-only                                    | 9     | Pending                                                                                                                                  | Pending                                                                                                                                                                |
+| INV-26 | Always at least one active admin                          | 9     | Pending                                                                                                                                  | Pending                                                                                                                                                                |
+| INV-27 | Attachment bytes never served as executable               | 11    | Pending                                                                                                                                  | Pending                                                                                                                                                                |
+| INV-28 | Attachment paths never derive from filename               | 11    | Pending                                                                                                                                  | Pending                                                                                                                                                                |
+| INV-29 | Auth endpoints are rate-limited                           | 4     | Pending                                                                                                                                  | Pending                                                                                                                                                                |
+| INV-30 | Focus is managed on route/overlay changes                 | 7     | Pending                                                                                                                                  | Pending                                                                                                                                                                |
+| INV-31 | Reduced motion fully stops non-essential animation        | 6     | Pending                                                                                                                                  | Pending                                                                                                                                                                |
 
 ---
 
@@ -204,6 +286,41 @@ Phase reports are delivered at the end of each phase and stored in the git histo
   Dependabot, `npm audit` gate.
 - All quality gates passed; `phase-1` tag created. Full report in the phase
   commit history and session transcript.
+
+### Phase 2 — llama.cpp chat and SSE observation (complete)
+
+- Added the minimal three-operation provider interface and native
+  OpenAI-compatible llama.cpp adapter, validated optional provider settings,
+  model discovery/validation, normalized safe errors, and separate reasoning.
+- Added server-minted in-memory generations with one guarded terminal
+  transition, cancellation/deadline handling, bounded TTL/cap cleanup, snapshot
+  and cancel routes, and snapshot-first SSE observation with ids/heartbeats.
+  Disconnect cleanup never cancels; reconnect receives current state then live
+  events. No persistence, replay, auth, conversations, or multi-provider work
+  was started.
+- Added the minimal accessible model/composer/stream/reasoning/cancel/status
+  UI, deterministic in-process HTTP provider fixtures, real HTTP/SSE tests, and
+  `scripts/verify-generation.ts`. Existing production and identity-verified
+  Windows dev-smoke cleanup remains intact.
+- Built-client Chromium verification used preinstalled external Python
+  Playwright, not a project dependency: generation, streaming, separate
+  reasoning, reload, forced browser-socket disconnect, manual reconnect,
+  completion, keyboard send, and cancel with late provider release passed.
+  Public snapshots confirmed the generation survived reload/disconnect. No page
+  errors occurred; the only console error was the expected incomplete-chunk
+  error from the intentional socket drop. The screenshot was reviewed and all
+  temporary fixtures/artifacts were removed; fixture processes stopped and
+  ports closed. Screen-reader/other AT behavior remains UNVERIFIED.
+- INV-04 → provider/route/shared DTO tests and real verification; INV-05 →
+  deterministic cancel/complete and late-chunk tests plus HTTP cancel
+  verification; INV-06 → observer-removal and real disconnect/reconnect tests.
+- No live `LLAMA_BASE_URL` was available. `docs/provider-notes.md` marks every
+  live shape/auth/reasoning/context/tokenize/error/router item **UNVERIFIED**;
+  only explicitly labeled deterministic fixture behavior is verified.
+- Workflow deviation: this phase is saved as local commits on `phase-2` only.
+  The coordinator independently reviews the saved result and holds creation of
+  the `phase-2` tag and any push; this session does not tag, push, merge, or
+  update `main`, and preserves `phase-1` at `c79e951`.
 
 ### Post-phase review bugfix addendum
 

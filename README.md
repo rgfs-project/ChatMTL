@@ -2,7 +2,7 @@
 
 A self-hosted, multi-user chat application with canonical Markdown storage, multi-provider LLM support, and a privacy-first architecture.
 
-> **Status**: Phase 1 (Foundation) is complete — toolchain, validated configuration, canonical error contract, strict validation/DTO conventions, structured redacting logs, `GET /api/health`, health UI, verification tooling, and CI. Only Phase 1 is implemented; Phases 2–17 are planned. See [Development Phases](#development-phases).
+> **Status**: Phases 1–2 are complete — foundation plus the server-owned llama.cpp provider, in-memory generation lifecycle, SSE observation, and minimal chat UI. Phase 3 (persistence) is next; Phases 3–17 remain planned. See [Development Phases](#development-phases).
 
 ## Overview
 
@@ -31,12 +31,14 @@ client/                     # React 19 + TypeScript + Vite frontend
 ├── index.html              # Pre-paint color-scheme script (docs/DESIGN.md §8)
 └── src/
     ├── main.tsx            # Entry point (React StrictMode)
-    ├── App.tsx             # Health page: loading / error / result states
-    ├── api/health.ts       # Typed GET /api/health client
+    ├── App.tsx             # Chat + retained health status layout
+    ├── GenerationPanel.tsx # Model selector, composer, stream/reasoning/cancel UI
+    ├── HealthStatus.tsx    # Phase 1 loading / error / result behavior
+    ├── api/                # Typed health, model, generation, and SSE DTO clients
     └── styles.css          # Flat design tokens, light/dark (docs/DESIGN.md)
 server/                     # Node 22 + Express 5 + TypeScript backend
 └── src/
-    ├── index.ts            # Boot: config → logger → app → listen (loopback)
+    ├── index.ts            # Boot: config → provider → generation manager → listen
     ├── app.ts              # Express wiring: JSON limit → routes → 404 → errors
     ├── config.ts           # Environment validated once at boot (fail fast)
     ├── logger.ts           # Structured JSON logs with secret redaction
@@ -44,15 +46,21 @@ server/                     # Node 22 + Express 5 + TypeScript backend
     ├── shutdown.ts         # Graceful SIGINT/SIGTERM shutdown
     ├── errors/app-error.ts # AppError → canonical status/code/details
     ├── middleware/         # Canonical error handler + 404 handler
-    └── routes/health.ts    # GET /api/health → { status: "ok", version }
+    ├── providers/          # Minimal Provider interface + llama.cpp HTTP/SSE adapter
+    ├── generations/        # Guarded in-memory state machine and bounded retention
+    ├── routes/             # Health, models, generation snapshot/cancel/stream routes
+    └── testing/            # Deterministic in-process HTTP provider and SSE reader
 shared/                     # Shared types/DTOs via the @shared/* alias
 └── src/
-    ├── errors.ts           # ErrorCode (Phase 1 codes) + canonical error DTO
+    ├── errors.ts           # Phase 1–2 ErrorCode + canonical error DTO
+    ├── generation.ts       # Explicit model/generation DTOs + runtime guards
     ├── health.ts           # HealthResponse DTO + builder + runtime guard
     └── version.ts          # APP_VERSION (test-locked to package.json)
 scripts/
 ├── verify.mjs              # Build + production smoke test (ephemeral port)
-├── verify-dev-server.mjs   # Direct dev:server startup/HTTP smoke + cleanup
+├── verify-generation.ts    # Real HTTP/SSE generation, reconnect, cancel verification
+├── verify-dev-server.mjs   # Identity-verified direct dev:server smoke + cleanup
+├── probe-provider.ts       # Gated, sanitized live llama.cpp observation probe
 └── verify-dev-server.test.mjs # Fail-closed command parser regressions
 .github/
 ├── workflows/ci.yml        # Every quality gate + npm audit on each push
@@ -82,8 +90,8 @@ scripts/
 
 ## Development Phases
 
-The project has 17 phase prompts, each building on the previous. Only Phase 1
-is complete; the remaining phases are planned:
+The project has 17 phase prompts, each building on the previous. Phases 1–2
+are complete; the remaining phases are planned:
 
 | Phase | Focus           | Key Deliverables                                         |
 | ----- | --------------- | -------------------------------------------------------- |
@@ -122,40 +130,88 @@ npm run dev
 
 `npm run dev` starts both the API server (http://127.0.0.1:3000) and the Vite
 dev client (http://localhost:5173), which proxies `/api` to the server. Open
-the client URL to see the health page.
+the client URL to use the minimal chat panel and retained health status. Set
+`LLAMA_BASE_URL` to a llama.cpp server root (for example
+`http://127.0.0.1:8080`) before starting generation; without it, health and
+the UI still boot but model/generation routes return `PROVIDER_UNAVAILABLE`.
 
 ### Configuration
 
 One module (`server/src/config.ts`) validates the environment once at boot and
 fails fast with a clear message. Supported variables (see `.env.example`):
 
-| Variable    | Default       | Meaning                                                 |
-| ----------- | ------------- | ------------------------------------------------------- |
-| `PORT`      | `3000`        | HTTP port (`0` = ephemeral, used by `verify`)           |
-| `DATA_DIR`  | `./data`      | Root of all persistent state (boundary only in Phase 1) |
-| `NODE_ENV`  | `development` | `development` \| `test` \| `production`                 |
-| `LOG_LEVEL` | `info`        | `debug` \| `info` \| `warn` \| `error`                  |
+| Variable                 | Default       | Meaning                                                 |
+| ------------------------ | ------------- | ------------------------------------------------------- |
+| `PORT`                   | `3000`        | HTTP port (`0` = ephemeral, used by `verify`)           |
+| `DATA_DIR`               | `./data`      | Persistent boundary; no writes until Phase 3            |
+| `NODE_ENV`               | `development` | `development` \| `test` \| `production`                 |
+| `LOG_LEVEL`              | `info`        | `debug` \| `info` \| `warn` \| `error`                  |
+| `LLAMA_BASE_URL`         | unset         | llama.cpp server root; enables the server-side provider |
+| `LLAMA_API_KEY`          | unset         | Optional bearer credential, used only by the server     |
+| `PROVIDER_TIMEOUT_MS`    | `120000`      | Upstream and generation deadline                        |
+| `DEFAULT_CONTEXT_TOKENS` | `4096`        | Validated fallback for Phase 3 prompt budgeting         |
+| `MAX_OUTPUT_TOKENS`      | `2048`        | `max_tokens` sent on each chat completion               |
+| `GENERATION_TTL_MS`      | `3600000`     | Terminal in-memory generation retention                 |
+| `GENERATION_CAP`         | `100`         | Maximum retained in-memory generations                  |
+| `SSE_HEARTBEAT_MS`       | `15000`       | Heartbeat interval, capped at the contract maximum      |
 
 The server binds to loopback (`127.0.0.1`) only — ChatDS is local-first and
 single-process.
 
+### Phase 2 HTTP and SSE API
+
+- `GET /api/models` → `{ "models": [{ "id", "contextLength"? }] }`; discovery is
+  server-side and upstream-only fields are stripped.
+- `POST /api/generations` with `{ "model", "messages" }` → `202` with exactly
+  `{ "generationId", "assistantMessageId" }`. Messages contain only `role`
+  (`system`, `user`, or `assistant`) and `content`; unknown fields are rejected.
+- `GET /api/generations/:id` → an explicit snapshot containing ids, model,
+  `state`, `content`, `reasoning`, and `terminalStatus`.
+- `POST /api/generations/:id/cancel` → the current snapshot; cancellation is
+  idempotent and late provider chunks are dropped.
+- `GET /api/generations/:id/stream` → SSE with `Content-Type: text/event-stream`,
+  `Cache-Control: no-cache`, `X-Accel-Buffering: no`, no compression, numeric
+  monotonically increasing ids, and `: ping` heartbeats at least every 15 seconds.
+
+The first SSE event is always `snapshot`; live `content` and `reasoning` events
+carry `{ "delta" }`, and `terminal` carries the final snapshot. Reconnecting
+gets a fresh snapshot followed by live events. Phase 2 intentionally has no
+replay buffer or `Last-Event-ID` resume guarantee (Phase 6 adds those). Closing
+or reloading an SSE connection only removes an observer; it never cancels the
+server-owned generation. Terminal records expire after `GENERATION_TTL_MS` and
+the cap evicts oldest terminal records first; if all records are active, the
+oldest is cancelled through the same guarded transition before eviction.
+
+The minimal UI keeps the model selector and composer keyboard accessible,
+uses a separate collapsed reasoning `<details>` area, provides Send/Cancel/
+Reconnect buttons with 44px minimum targets, and exposes polite status and
+assertive error live regions. It uses the existing flat tokens and reduced-
+motion rule; Phase 2 adds no shimmer or auto-scroll animation. Built-client
+Chromium flows were exercised with preinstalled external Playwright (generate,
+stream, reasoning, reload, forced disconnect/manual reconnect, completion,
+keyboard send, and cancel with late release). No Playwright dependency was added.
+Real screen-reader and other assistive-technology behavior remains unverified;
+Playwright-backed project E2E is Phase 6.
+
 ### Scripts
 
-| Script         | What it does                                                    |
-| -------------- | --------------------------------------------------------------- |
-| `dev`          | Run dev server + dev client together                            |
-| `dev:server`   | API server with Node watch reload (`node --watch --import tsx`) |
-| `dev:client`   | Vite dev client with `/api` proxy                               |
-| `build`        | Build client (Vite) and server (esbuild bundle) into `dist/`    |
-| `start`        | Run the built server (`node dist/server/index.js`)              |
-| `preview`      | Serve the built client (Vite preview, `/api` proxied)           |
-| `test`         | Run the Vitest suite (server, shared, client)                   |
-| `test:watch`   | Vitest in watch mode                                            |
-| `typecheck`    | Strict TypeScript check across all projects                     |
-| `lint`         | ESLint 9 flat config                                            |
-| `format`       | Prettier write                                                  |
-| `format:check` | Prettier check (CI gate)                                        |
-| `verify`       | Build + production and direct `dev:server` smoke tests          |
+| Script              | What it does                                                        |
+| ------------------- | ------------------------------------------------------------------- |
+| `dev`               | Run dev server + dev client together                                |
+| `dev:server`        | API server with Node watch reload (`node --watch --import tsx`)     |
+| `dev:client`        | Vite dev client with `/api` proxy                                   |
+| `build`             | Build client (Vite) and server (esbuild bundle) into `dist/`        |
+| `start`             | Run the built server (`node dist/server/index.js`)                  |
+| `preview`           | Serve the built client (Vite preview, `/api` proxied)               |
+| `test`              | Run the Vitest suite (server, shared, client)                       |
+| `test:watch`        | Vitest in watch mode                                                |
+| `typecheck`         | Strict TypeScript check across all projects                         |
+| `lint`              | ESLint 9 flat config                                                |
+| `format`            | Prettier write                                                      |
+| `format:check`      | Prettier check (CI gate)                                            |
+| `probe:provider`    | Run the gated, sanitized live provider probe                        |
+| `verify:generation` | Real in-process HTTP/SSE generation/reconnect/cancel check          |
+| `verify`            | Build + production, generation/SSE, and identity-verified dev smoke |
 
 `dev:server` uses Node's built-in watch mode with `tsx` loaded through
 `--import`, replacing the former `tsx watch` command that could not start its
@@ -175,14 +231,18 @@ npm run preview  # built client on http://localhost:4173 (proxies /api)
 ### Testing
 
 ```bash
-npm test           # Unit + HTTP (Supertest) + client (jsdom) tests
+npm test           # Unit + real HTTP/SSE + client (jsdom) tests
 npm run test:watch # Watch mode
-npm run verify     # Production smoke + direct dev:server startup/HTTP smoke
+npm run verify     # Production + real generation/SSE + direct dev:server smoke
+npm run probe:provider # Optional live probe; skipped when LLAMA_BASE_URL is unset
 ```
 
-End-to-end Playwright tests are introduced in Phase 6. Invariants INV-01…INV-03
-are covered by tests named with their invariant id; see
-[ARCHITECTURE.md](ARCHITECTURE.md) for the mapping.
+End-to-end Playwright tests are introduced in Phase 6; no Playwright project
+dependency is added in Phase 2. Invariants INV-01…INV-06 are covered by tests
+named with their invariant id; see [ARCHITECTURE.md](ARCHITECTURE.md) for the
+mapping. The deterministic provider is an in-process HTTP test double, not a
+claim about a live llama.cpp server. See [docs/provider-notes.md](docs/provider-notes.md)
+for verified fixture behavior and every live item currently marked UNVERIFIED.
 
 ## CI
 
@@ -190,8 +250,9 @@ On `ubuntu-latest` and `windows-latest` (20-minute job timeout), every push and
 pull request runs (`.github/workflows/ci.yml`): `format:check`, `lint`,
 `typecheck`, `test`, `build`, `verify`, and
 `npm audit --omit=dev --audit-level=high` (blocks on high/critical findings).
-`verify` includes production and direct `dev:server` startup/HTTP smoke tests;
-it does not assert `concurrently`, proxy interaction, or watch reload. See the
+`verify` includes production, real HTTP/SSE generation/disconnect/reconnect/cancel,
+and direct `dev:server` startup/HTTP smoke tests; it does not assert
+`concurrently`, proxy interaction, or watch reload. See the
 post-phase verification addendum in [ARCHITECTURE.md](ARCHITECTURE.md) for
 cleanup boundaries and residual limits. `.github/workflows/codeql.yml` runs
 CodeQL analysis for JavaScript/TypeScript, and `.github/dependabot.yml` opens
@@ -218,13 +279,16 @@ data/
 
 **Backup**: Back up the entire `data/` directory. The `index/` subdirectory is derived and can be rebuilt.
 
-**Phase 1 note**: `data/` exists as the persistent boundary (with `.gitkeep`);
-nothing writes to it yet. Storage arrives in Phase 3.
+**Phase 2 note**: `data/` remains the persistent boundary (with `.gitkeep`);
+Phase 2 generations are deliberately in memory and nothing is written to it.
+Canonical Markdown storage arrives in Phase 3. Losing the process loses these
+disposable generation records, not user conversations.
 
 ## Documentation
 
 - [PLAN.md](PLAN.md) — Implementation strategy and phase overview
 - [docs/DESIGN.md](docs/DESIGN.md) — Design decisions and visual direction
+- [docs/provider-notes.md](docs/provider-notes.md) — Live probe register and UNVERIFIED limitations
 - [docs/GAP-ANALYSIS.md](docs/GAP-ANALYSIS.md) — Gap analysis from multi-skill review
 - [docs/SKILL-ANALYSIS.md](docs/SKILL-ANALYSIS.md) — Complete 12-skill analysis findings
 - [docs/research/unsloth-web-search-findings.md](docs/research/unsloth-web-search-findings.md) — Web search research
@@ -234,9 +298,11 @@ nothing writes to it yet. Storage arrives in Phase 3.
 
 ## Security
 
-Phase 1 currently provides canonical errors, strict request validation,
-loopback-only binding, and structured log redaction. The following features
-are **planned, not yet implemented**:
+Phases 1–2 currently provide canonical errors, strict request validation,
+explicit DTOs, loopback-only binding, structured log redaction, server-only
+provider credentials, normalized provider failures, and SSE observation that
+does not cancel on disconnect. The following features are **planned, not yet
+implemented**:
 
 - Passwords hashed with Argon2id and session tokens hashed at rest (Phase 4)
 - CSRF protection on state-changing routes (Phase 4)

@@ -1,0 +1,237 @@
+import assert from 'node:assert/strict';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo, Socket } from 'node:net';
+
+import {
+  GenerationState,
+  isGenerationCreated,
+  isGenerationSnapshot,
+  type GenerationSnapshot,
+} from '../shared/src/generation';
+import { createApp } from '../server/src/app';
+import { GenerationManager } from '../server/src/generations/generation-manager';
+import { createNullLogger } from '../server/src/logger';
+import { LlamaCppProvider } from '../server/src/providers/llama-cpp';
+import {
+  chatChunk,
+  startMockProvider,
+  writeProviderData,
+  type MockStreamHandler,
+} from '../server/src/testing/mock-provider';
+import { openSse, type SseReader, type SseRecord } from '../server/src/testing/sse-client';
+
+interface Deferred {
+  promise: Promise<void>;
+  resolve: () => void;
+}
+
+function deferred(): Deferred {
+  let resolve!: () => void;
+  const promise = new Promise<void>((resolvePromise) => {
+    resolve = resolvePromise;
+  });
+  return { promise, resolve };
+}
+
+type EventRecord = Extract<SseRecord, { kind: 'event' }>;
+
+async function readTerminal(reader: SseReader): Promise<EventRecord[]> {
+  const events: EventRecord[] = [];
+  while (true) {
+    const event = await reader.nextEvent();
+    assert.ok(event !== null, 'SSE closed before a terminal event');
+    events.push(event);
+    if (event.event === 'terminal') return events;
+  }
+}
+
+function eventData(event: EventRecord): GenerationSnapshot {
+  const value: unknown = JSON.parse(event.data);
+  assert.ok(isGenerationSnapshot(value), 'terminal/snapshot event must be a safe snapshot DTO');
+  return value;
+}
+
+async function postGeneration(baseUrl: string, content: string) {
+  const response = await fetch(`${baseUrl}/api/generations`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({
+      model: 'mock-model',
+      messages: [{ role: 'user', content }],
+    }),
+  });
+  const body: unknown = await response.json();
+  assert.equal(response.status, 202);
+  assert.ok(isGenerationCreated(body));
+  return body;
+}
+
+async function getSnapshot(baseUrl: string, id: string): Promise<GenerationSnapshot> {
+  const response = await fetch(`${baseUrl}/api/generations/${encodeURIComponent(id)}`);
+  const body: unknown = await response.json();
+  assert.equal(response.status, 200);
+  assert.ok(isGenerationSnapshot(body));
+  return body;
+}
+
+async function main(): Promise<void> {
+  const gate = deferred();
+  const cancelGate = deferred();
+  const onStream: MockStreamHandler = async (request, response) => {
+    const body = request.body as { messages?: Array<{ content?: unknown }> };
+    const prompt = body.messages?.[0]?.content;
+    response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+    if (prompt === 'cancel') {
+      writeProviderData(response, chatChunk({ content: 'partial' }));
+      await cancelGate.promise;
+      writeProviderData(response, chatChunk({ content: ' late' }));
+      writeProviderData(response, chatChunk({}, 'stop'));
+      writeProviderData(response, '[DONE]');
+      response.end();
+      return;
+    }
+    writeProviderData(response, chatChunk({ reasoning_content: 'verified reasoning ' }));
+    writeProviderData(response, chatChunk({ content: 'Hello' }));
+    await gate.promise;
+    writeProviderData(response, chatChunk({ content: ' world' }));
+    writeProviderData(response, chatChunk({}, 'stop'));
+    writeProviderData(response, {
+      choices: [],
+      usage: { total_tokens: 3 },
+      timings: { predicted_ms: 1 },
+    });
+    writeProviderData(response, '[DONE]');
+    response.end();
+  };
+
+  const mock = await startMockProvider({
+    apiKey: 'verify-provider-secret',
+    onStream,
+  });
+  let manager: GenerationManager | undefined;
+  let server: Server | undefined;
+  const sockets = new Set<Socket>();
+  const readers: SseReader[] = [];
+
+  try {
+    const provider = new LlamaCppProvider({
+      baseUrl: mock.baseUrl,
+      apiKey: 'verify-provider-secret',
+      timeoutMs: 2_000,
+      maxOutputTokens: 32,
+    });
+    manager = new GenerationManager({
+      provider,
+      timeoutMs: 2_000,
+      retentionMs: 60_000,
+      cap: 10,
+      maxOutputTokens: 32,
+    });
+    const app = createApp(createNullLogger(), { generationManager: manager, heartbeatMs: 25 });
+    server = createServer(app);
+    const listeningServer = server;
+    listeningServer.on('connection', (socket) => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      listeningServer.once('error', reject);
+      listeningServer.listen(0, '127.0.0.1', () => resolve());
+    });
+    const address = listeningServer.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+
+    const modelsResponse = await fetch(`${baseUrl}/api/models`);
+    const modelsBody = await modelsResponse.json();
+    assert.equal(modelsResponse.status, 200);
+    assert.equal(JSON.stringify(modelsBody).includes('verify-provider-secret'), false);
+    assert.equal(JSON.stringify(modelsBody).includes('mock-upstream-owner'), false);
+
+    const created = await postGeneration(baseUrl, 'verify hello');
+    const first = await openSse(`${baseUrl}/api/generations/${created.generationId}/stream`);
+    readers.push(first);
+    assert.match(first.response.headers.get('content-type') ?? '', /text\/event-stream/);
+    assert.equal(first.response.headers.get('cache-control'), 'no-cache');
+    assert.equal(first.response.headers.get('x-accel-buffering'), 'no');
+    assert.equal(first.response.headers.get('content-encoding'), null);
+    assert.equal((await first.nextEvent())?.event, 'snapshot');
+    assert.equal((await first.nextEvent())?.event, 'reasoning');
+    assert.equal((await first.nextEvent())?.event, 'content');
+    assert.deepEqual(await first.next(), { kind: 'comment', text: 'ping' });
+    await first.cancel();
+
+    // Releasing the provider after disconnect must still finish the generation.
+    gate.resolve();
+    const reconnected = await openSse(`${baseUrl}/api/generations/${created.generationId}/stream`);
+    readers.push(reconnected);
+    const reconnectedEvents = await readTerminal(reconnected);
+    assert.equal(reconnectedEvents[0]?.event, 'snapshot');
+    assert.equal(eventData(reconnectedEvents.at(-1)!).state, GenerationState.COMPLETED);
+    const completed = await getSnapshot(baseUrl, created.generationId);
+    assert.equal(completed.content, 'Hello world');
+    assert.equal(completed.reasoning, 'verified reasoning ');
+    assert.equal(completed.terminalStatus, GenerationState.COMPLETED);
+
+    const cancelling = await postGeneration(baseUrl, 'cancel');
+    const cancelStream = await openSse(
+      `${baseUrl}/api/generations/${cancelling.generationId}/stream`,
+    );
+    readers.push(cancelStream);
+    const cancelFirst = await cancelStream.nextEvent();
+    assert.equal(cancelFirst?.event, 'snapshot');
+    assert.ok(cancelFirst !== null && cancelFirst.kind === 'event');
+    const cancelSnapshot = eventData(cancelFirst);
+    assert.ok(cancelSnapshot.content === '' || cancelSnapshot.content === 'partial');
+    const cancelResponse = await fetch(
+      `${baseUrl}/api/generations/${cancelling.generationId}/cancel`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      },
+    );
+    const cancelBody: unknown = await cancelResponse.json();
+    assert.equal(cancelResponse.status, 200);
+    assert.ok(isGenerationSnapshot(cancelBody));
+    assert.equal(cancelBody.state, GenerationState.CANCELLED);
+    cancelGate.resolve();
+    const cancelEvents = await readTerminal(cancelStream);
+    assert.equal(cancelEvents.filter((event) => event.event === 'terminal').length, 1);
+    const cancelled = await getSnapshot(baseUrl, cancelling.generationId);
+    assert.equal(cancelled.state, GenerationState.CANCELLED);
+    assert.equal(cancelled.content, 'partial');
+
+    const exposed = JSON.stringify({
+      modelsBody,
+      completed,
+      cancelled,
+      reconnectedEvents,
+      cancelEvents,
+    });
+    assert.equal(exposed.includes('verify-provider-secret'), false);
+    assert.equal(exposed.includes('verify hello'), false);
+    console.log(
+      'verify:generation: PASS — real HTTP/SSE generation, heartbeat, disconnect/reconnect, and cancel',
+    );
+    console.log(
+      'verify:generation: cleanup scope — in-process servers/sockets only; no child processes started',
+    );
+  } finally {
+    for (const reader of readers) await reader.cancel();
+    manager?.close();
+    if (server !== undefined) {
+      const listeningServer = server;
+      const closed = new Promise<void>((resolve) => listeningServer.close(() => resolve()));
+      for (const socket of [...sockets]) socket.destroy();
+      await closed;
+    }
+    await mock.close();
+  }
+}
+
+main().catch((error: unknown) => {
+  const message = error instanceof Error ? (error.stack ?? error.message) : String(error);
+  console.error(`verify:generation: FAIL — ${message}`);
+  process.exitCode = 1;
+});

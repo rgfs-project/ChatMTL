@@ -40,7 +40,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ['server/**/*.{ts,tsx}', 'shared/**/*.{ts,tsx}', '*.config.ts', 'scripts/**/*.mjs'],
+    files: ['server/**/*.{ts,tsx}', 'shared/**/*.{ts,tsx}', '*.config.ts', 'scripts/**/*.{ts,mjs}'],
     languageOptions: {
       globals: globals.node,
     },

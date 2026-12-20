@@ -23,7 +23,9 @@
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "verify": "node scripts/verify.mjs && node scripts/verify-dev-server.mjs"
+    "probe:provider": "node --import tsx scripts/probe-provider.ts",
+    "verify:generation": "node --import tsx scripts/verify-generation.ts",
+    "verify": "node scripts/verify.mjs && npm run verify:generation && node scripts/verify-dev-server.mjs"
   },
   "dependencies": {
     "express": "^5.3.0",
