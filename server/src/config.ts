@@ -12,6 +12,7 @@ export const PROVIDER_DEFAULTS = {
   timeoutMs: 120_000,
   defaultContextTokens: 4_096,
   maxOutputTokens: 2_048,
+  discoveryTtlMs: 30_000,
 } as const;
 
 export const GENERATION_DEFAULTS = {
@@ -76,6 +77,12 @@ const EnvSchema = z.object({
     .optional(),
   LLAMA_API_KEY: z.string().min(1).optional(),
   PROVIDER_TIMEOUT_MS: optionalTimerMs.optional(),
+  PROVIDER_DISCOVERY_TTL_MS: optionalTimerMs.optional(),
+  ALLOW_PRIVATE_PROVIDER_HOSTS: z
+    .enum(['true', 'false', '1', '0'])
+    .transform((value) => value === 'true' || value === '1')
+    .optional(),
+  PROVIDER_HOST_ALLOWLIST: z.string().max(4_096).optional(),
   DEFAULT_CONTEXT_TOKENS: optionalPositiveInt.optional(),
   MAX_OUTPUT_TOKENS: optionalPositiveInt.optional(),
   GENERATION_TTL_MS: optionalRetentionMs.optional(),
@@ -94,6 +101,12 @@ export interface ProviderSettings {
   timeoutMs: number;
   defaultContextTokens: number;
   maxOutputTokens: number;
+}
+
+export interface ProviderSecuritySettings {
+  allowPrivateProviderHosts: boolean;
+  providerHostAllowlist: string | undefined;
+  discoveryTtlMs: number;
 }
 
 export interface GenerationSettings {
@@ -168,6 +181,14 @@ export function resolveProviderSettings(config: AppConfig): ProviderSettings | n
     timeoutMs: config.PROVIDER_TIMEOUT_MS ?? PROVIDER_DEFAULTS.timeoutMs,
     defaultContextTokens: config.DEFAULT_CONTEXT_TOKENS ?? PROVIDER_DEFAULTS.defaultContextTokens,
     maxOutputTokens: config.MAX_OUTPUT_TOKENS ?? PROVIDER_DEFAULTS.maxOutputTokens,
+  };
+}
+
+export function resolveProviderSecuritySettings(config: AppConfig): ProviderSecuritySettings {
+  return {
+    allowPrivateProviderHosts: config.ALLOW_PRIVATE_PROVIDER_HOSTS ?? true,
+    providerHostAllowlist: config.PROVIDER_HOST_ALLOWLIST,
+    discoveryTtlMs: config.PROVIDER_DISCOVERY_TTL_MS ?? PROVIDER_DEFAULTS.discoveryTtlMs,
   };
 }
 

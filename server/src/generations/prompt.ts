@@ -2,7 +2,10 @@ import type { Conversation } from '@shared/conversation';
 import type { GenerationMessage } from '@shared/generation';
 
 import type { Logger } from '../logger';
+import { fallbackTokenCount } from '../providers/counting';
 import { serializeProviderChatRequest, type ProviderChatRequest } from '../providers/types';
+
+export { fallbackTokenCount } from '../providers/counting';
 
 export interface PromptEntry {
   id: string;
@@ -74,10 +77,6 @@ export function assembleHistoricalPrompt(
     });
   }
   return { entries: [...systems, ...conversational], omittedToolCount };
-}
-
-export function fallbackTokenCount(exactSerializedRequestBody: string): number {
-  return Math.ceil(Buffer.byteLength(exactSerializedRequestBody, 'utf8') / 3);
 }
 
 /**

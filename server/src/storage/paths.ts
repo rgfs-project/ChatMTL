@@ -66,6 +66,10 @@ export class DataPaths {
     return this.assertInside(path.join(this.systemDirectory(), 'users.index.json'));
   }
 
+  providersPath(): string {
+    return this.assertInside(path.join(this.systemDirectory(), 'providers.json'));
+  }
+
   sessionsDirectory(): string {
     return this.assertInside(path.join(this.systemDirectory(), 'sessions'));
   }

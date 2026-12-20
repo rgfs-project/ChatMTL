@@ -1,4 +1,4 @@
-import type { GenerationMessage, ModelInfo } from '@shared/generation';
+import type { GenerationMessage, ModelInfo, ProviderCapabilities } from '@shared/generation';
 
 /** The complete provider surface needed by Phase 2 generation. */
 export interface ProviderChatRequest {
@@ -35,4 +35,10 @@ export interface Provider {
   streamChat(request: ProviderChatRequest, callbacks: ProviderStreamCallbacks): Promise<void>;
   /** Aborts the server-side upstream request. Unknown/already-finished ids are no-ops. */
   cancel(requestId: string): Promise<void>;
+  /** Used only when the Phase 5 evidence record verifies discovery capabilities. */
+  readonly discoveredCapabilities?: Partial<
+    Pick<ProviderCapabilities, 'vision' | 'reasoning' | 'tools'>
+  >;
+  /** Exact-serialized-body counter; generic tokenize/probe methods never qualify. */
+  countRequestTokens?(exactSerializedRequestBody: string): Promise<number>;
 }

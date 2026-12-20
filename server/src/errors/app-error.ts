@@ -101,6 +101,14 @@ export class AppError extends Error {
     return new AppError(429, ErrorCode.RATE_LIMITED, 'Too many authentication attempts');
   }
 
+  static providerNotFound(message = 'The selected provider is not available'): AppError {
+    return new AppError(400, ErrorCode.PROVIDER_NOT_FOUND, message);
+  }
+
+  static endpointNotAllowed(message = 'The provider endpoint is not allowed'): AppError {
+    return new AppError(400, ErrorCode.ENDPOINT_NOT_ALLOWED, message);
+  }
+
   static internal(message = 'Internal server error', details?: Record<string, unknown>): AppError {
     return new AppError(500, ErrorCode.INTERNAL, message, details);
   }

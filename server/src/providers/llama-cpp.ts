@@ -3,6 +3,13 @@ import { createModelInfo, type ModelInfo } from '@shared/generation';
 
 import { MAX_TIMER_MS, type ProviderSettings } from '../config';
 import { ProviderCancelledError, ProviderError, normalizeProviderError } from './errors';
+import { createGuardedFetch } from './guarded-fetch';
+import {
+  DEFAULT_SSRF_POLICY,
+  validateProviderBaseUrl,
+  type ProviderDnsResolver,
+  type SsrfPolicy,
+} from './ssrf';
 import {
   serializeProviderChatRequest,
   type Provider,
@@ -28,8 +35,10 @@ export interface LlamaCppProviderOptions {
   timeoutMs?: number;
   defaultContextTokens?: number;
   maxOutputTokens?: number;
-  /** Injection point for tests; production uses the native Node fetch. */
+  /** Test-only injection; production uses the DNS-pinning guarded transport. */
   fetchImpl?: typeof fetch;
+  ssrfPolicy?: SsrfPolicy;
+  resolveDns?: ProviderDnsResolver;
 }
 
 interface ParsedChunk {
@@ -343,18 +352,11 @@ export class LlamaCppProvider implements Provider {
   private readonly controllers = new Map<string, AbortController>();
 
   constructor(options: LlamaCppProviderOptions | ProviderSettings) {
+    const ssrfPolicy =
+      ('ssrfPolicy' in options ? options.ssrfPolicy : undefined) ?? DEFAULT_SSRF_POLICY;
     let baseUrl: string;
     try {
-      const parsed = new URL(options.baseUrl);
-      if (
-        (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
-        parsed.username !== '' ||
-        parsed.password !== '' ||
-        parsed.search !== '' ||
-        parsed.hash !== ''
-      ) {
-        throw new Error('invalid');
-      }
+      validateProviderBaseUrl(options.baseUrl, ssrfPolicy);
       baseUrl = options.baseUrl.replace(/\/+$/, '');
     } catch {
       throw new TypeError('Invalid llama.cpp base URL');
@@ -364,7 +366,9 @@ export class LlamaCppProvider implements Provider {
     this.timeoutMs = options.timeoutMs ?? 120_000;
     this.defaultContextTokens = options.defaultContextTokens ?? 4_096;
     this.maxOutputTokens = options.maxOutputTokens ?? 2_048;
-    this.fetchImpl = ('fetchImpl' in options ? options.fetchImpl : undefined) ?? fetch;
+    const fetchImpl = 'fetchImpl' in options ? options.fetchImpl : undefined;
+    const resolveDns = 'resolveDns' in options ? options.resolveDns : undefined;
+    this.fetchImpl = fetchImpl ?? createGuardedFetch({ policy: ssrfPolicy, resolveDns });
     if (
       !Number.isInteger(this.timeoutMs) ||
       this.timeoutMs <= 0 ||
