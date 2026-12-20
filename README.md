@@ -140,20 +140,20 @@ the UI still boot but model/generation routes return `PROVIDER_UNAVAILABLE`.
 One module (`server/src/config.ts`) validates the environment once at boot and
 fails fast with a clear message. Supported variables (see `.env.example`):
 
-| Variable                 | Default       | Meaning                                                 |
-| ------------------------ | ------------- | ------------------------------------------------------- |
-| `PORT`                   | `3000`        | HTTP port (`0` = ephemeral, used by `verify`)           |
-| `DATA_DIR`               | `./data`      | Persistent boundary; no writes until Phase 3            |
-| `NODE_ENV`               | `development` | `development` \| `test` \| `production`                 |
-| `LOG_LEVEL`              | `info`        | `debug` \| `info` \| `warn` \| `error`                  |
-| `LLAMA_BASE_URL`         | unset         | llama.cpp server root; enables the server-side provider |
-| `LLAMA_API_KEY`          | unset         | Optional bearer credential, used only by the server     |
-| `PROVIDER_TIMEOUT_MS`    | `120000`      | Upstream and generation deadline                        |
-| `DEFAULT_CONTEXT_TOKENS` | `4096`        | Validated fallback for Phase 3 prompt budgeting         |
-| `MAX_OUTPUT_TOKENS`      | `2048`        | `max_tokens` sent on each chat completion               |
-| `GENERATION_TTL_MS`      | `3600000`     | Terminal in-memory generation retention                 |
-| `GENERATION_CAP`         | `100`         | Maximum retained in-memory generations                  |
-| `SSE_HEARTBEAT_MS`       | `15000`       | Heartbeat interval, capped at the contract maximum      |
+| Variable                 | Default       | Meaning                                                                                                                                  |
+| ------------------------ | ------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `PORT`                   | `3000`        | HTTP port (`0` = ephemeral, used by `verify`)                                                                                            |
+| `DATA_DIR`               | `./data`      | Persistent boundary; no writes until Phase 3                                                                                             |
+| `NODE_ENV`               | `development` | `development` \| `test` \| `production`                                                                                                  |
+| `LOG_LEVEL`              | `info`        | `debug` \| `info` \| `warn` \| `error`                                                                                                   |
+| `LLAMA_BASE_URL`         | unset         | llama.cpp server root; enables the server-side provider                                                                                  |
+| `LLAMA_API_KEY`          | unset         | Optional bearer credential, used only by the server                                                                                      |
+| `PROVIDER_TIMEOUT_MS`    | `120000`      | Upstream and generation deadline (max `2147483647`)                                                                                      |
+| `DEFAULT_CONTEXT_TOKENS` | `4096`        | Validated fallback for Phase 3 prompt budgeting                                                                                          |
+| `MAX_OUTPUT_TOKENS`      | `2048`        | `max_tokens` sent on each chat completion                                                                                                |
+| `GENERATION_TTL_MS`      | `3600000`     | Terminal in-memory generation retention (max `2147483647`; Phase 6 prompt names this `GENERATION_RETENTION_MS` — resolve before Phase 6) |
+| `GENERATION_CAP`         | `100`         | Maximum retained in-memory generations                                                                                                   |
+| `SSE_HEARTBEAT_MS`       | `15000`       | Heartbeat interval, capped at the contract maximum                                                                                       |
 
 The server binds to loopback (`127.0.0.1`) only — ChatDS is local-first and
 single-process.
@@ -168,7 +168,9 @@ single-process.
 - `GET /api/generations/:id` → an explicit snapshot containing ids, model,
   `state`, `content`, `reasoning`, and `terminalStatus`.
 - `POST /api/generations/:id/cancel` → the current snapshot; cancellation is
-  idempotent and late provider chunks are dropped.
+  idempotent and late provider chunks are dropped. A legitimately empty body
+  is accepted; any supplied body must be valid JSON with no unknown fields —
+  unparsed bodies (e.g. `text/plain`) are rejected with `VALIDATION`.
 - `GET /api/generations/:id/stream` → SSE with `Content-Type: text/event-stream`,
   `Cache-Control: no-cache`, `X-Accel-Buffering: no`, no compression, numeric
   monotonically increasing ids, and `: ping` heartbeats at least every 15 seconds.
@@ -185,7 +187,12 @@ oldest is cancelled through the same guarded transition before eviction.
 The minimal UI keeps the model selector and composer keyboard accessible,
 uses a separate collapsed reasoning `<details>` area, provides Send/Cancel/
 Reconnect buttons with 44px minimum targets, and exposes polite status and
-assertive error live regions. It uses the existing flat tokens and reduced-
+assertive error live regions. The composer stays editable while a generation
+runs (submission is guarded, so Enter keeps focus); a failed send is marked
+not-sent, excluded from later history, and retried explicitly; a fatally closed
+stream (e.g. HTTP 404 for an evicted generation) is verified and forgotten
+instead of reconnecting forever; transient restore/model failures offer direct
+retry with model-specific copy. It uses the existing flat tokens and reduced-
 motion rule; Phase 2 adds no shimmer or auto-scroll animation. Built-client
 Chromium flows were exercised with preinstalled external Playwright (generate,
 stream, reasoning, reload, forced disconnect/manual reconnect, completion,
