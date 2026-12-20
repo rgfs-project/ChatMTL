@@ -44,9 +44,7 @@ describe('probe-provider truthfulness', () => {
     mock = undefined;
 
     const observations = await liveObservations(settings(baseUrl, 500));
-    expect(statuses(observations)).toEqual(
-      Object.values(observations).map(() => 'UNVERIFIED'),
-    );
+    expect(statuses(observations)).toEqual(Object.values(observations).map(() => 'UNVERIFIED'));
     expect(statuses(observations)).not.toContain('verified');
   });
 
@@ -93,7 +91,9 @@ describe('probe-provider truthfulness', () => {
         writeProviderData(
           response,
           chatChunk(
-            body.model === 'gamma' ? { content: 'hi', reasoning_content: 'think' } : { content: 'hi' },
+            body.model === 'gamma'
+              ? { content: 'hi', reasoning_content: 'think' }
+              : { content: 'hi' },
             finish,
           ),
         );
@@ -112,11 +112,9 @@ describe('probe-provider truthfulness', () => {
       const body = request.body as { stream?: boolean; model?: string };
       return body.stream === true;
     });
-    expect(streamProbes.map((request) => (request.body as { model: string }).model).sort()).toEqual([
-      'alpha',
-      'beta',
-      'gamma',
-    ]);
+    expect(streamProbes.map((request) => (request.body as { model: string }).model).sort()).toEqual(
+      ['alpha', 'beta', 'gamma'],
+    );
 
     const multi = observations['Multi-model/router behavior'];
     expect(multi?.status).toBe('verified');

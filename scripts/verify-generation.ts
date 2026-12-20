@@ -183,10 +183,7 @@ async function main(): Promise<void> {
     readers.push(reconnected);
     const reconnectedEvents = await readToEof(reconnected);
     assert.equal(reconnectedEvents[0]?.event, 'snapshot');
-    assert.equal(
-      reconnectedEvents.filter((event) => event.event === 'terminal').length,
-      1,
-    );
+    assert.equal(reconnectedEvents.filter((event) => event.event === 'terminal').length, 1);
     assert.equal(eventData(reconnectedEvents.at(-1)!).state, GenerationState.COMPLETED);
     const completed = await getSnapshot(baseUrl, created.generationId);
     assert.equal(completed.content, 'Hello world');

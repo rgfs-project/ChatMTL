@@ -285,7 +285,10 @@ async function probeProps(settings: ProviderSettings): Promise<Observation> {
   if (result.response === undefined) return unverified(`request ${result.failure ?? 'failed'}`);
   const payload = await readBoundedPayload(result.response);
   const nCtx =
-    payload.ok && typeof payload.value === 'object' && payload.value !== null && 'n_ctx' in payload.value
+    payload.ok &&
+    typeof payload.value === 'object' &&
+    payload.value !== null &&
+    'n_ctx' in payload.value
       ? (payload.value as { n_ctx?: unknown }).n_ctx
       : undefined;
   return verified(
