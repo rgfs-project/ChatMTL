@@ -265,7 +265,12 @@ See contracts §6 and Phase 4 prompt.
   original error category. The deadline stays active through body
   consumption: a timeout while reading the `/v1/models` body maps to
   `PROVIDER_TIMEOUT` (504), not `PROVIDER_ERROR`. `/v1/models` JSON reads and
-  SSE event buffers are byte-bounded.
+  SSE event buffers are byte-bounded. Bounds apply incrementally: complete
+  events are parsed first and the byte cap applies only to the unparsed
+  leftover, so a single coalesced read whose valid terminal event is followed
+  by oversized late lines is honored (every later byte is ignored) instead of
+  being rejected before the terminal event is seen; oversized individual
+  events and unbounded leftovers still fail safely.
 - `scripts/probe-provider.ts` is gated on `LLAMA_BASE_URL` and writes only
   sanitized shapes/status/metadata to `docs/provider-notes.md`. Every note
   status is derived from actual sub-probes: closed ports, empty 200 streams,
@@ -276,10 +281,18 @@ See contracts §6 and Phase 4 prompt.
   active through body consumption. Mirroring the provider, the probe stops
   consumption and cancels its reader immediately after the terminal chunk —
   including when later lines share the same network buffer — so a held-open
-  response cannot turn an observed finish into a timeout. HTTP error
+  response cannot turn an observed finish into a timeout. Like the provider,
+  the probe parses complete events incrementally and applies its byte cap only
+  to the unparsed leftover, so a coalesced read whose terminal event is
+  followed by oversized late lines is honored. HTTP error
   responses keep every principal streaming row **UNVERIFIED** (single-model
   and multi-model alike) and are recorded in a separate explicit
-  verified-negative register row. At most four discovered models are probed
+  verified-negative register row. Endpoint availability is never guessed:
+  `/props` context discovery is verified only for HTTP success with a numeric
+  `n_ctx`, and tokenize availability only for HTTP success with the expected
+  object-with-`tokens`-array shape; 404/other negative responses are recorded
+  as explicit negative evidence with the row left **UNVERIFIED**, and
+  wrong-shape or over-bound bodies also stay **UNVERIFIED**. At most four discovered models are probed
   under one aggregate phase deadline (bounding sequential work and retained
   results); the principal rows aggregate every probed model's
   chunk/finish/usage/reasoning evidence rather than collapsing to the first
@@ -550,6 +563,29 @@ resolves`) is tested, not only `CLOSED → Cancel`.
   work and retained results; overflow models are named in the notes and force
   every aggregate row **UNVERIFIED**. Many-model stalling and model-cap tests
   prove bounded time and truthful overflow reporting.
+
+### Phase 2 fourth-review addendum (terminal-first bounds and availability gating)
+
+- **Incremental bounds vs terminal-first handling (provider and probe)**: both
+  SSE readers now parse complete events incrementally and apply their byte caps
+  only to the unparsed leftover, after earlier events — especially terminal
+  events — have been handled. A single coalesced read whose valid terminal
+  event is followed by enough late lines to exceed the cap is honored and every
+  later byte is ignored, instead of being rejected before the terminal event is
+  seen. Oversized individual events (per-event data bound) and unbounded
+  leftovers (no newline) still fail safely. Deterministic single-read
+  regressions (injected one-chunk upstreams) cover the coalesced-terminal case
+  for both readers plus oversized-leftover and oversized-event boundary cases;
+  the coalesced tests fail against the pre-fix code.
+- **Availability requires HTTP success and expected shape**: `/props` context
+  discovery is verified only for HTTP success with a numeric `n_ctx`, and
+  tokenize availability only for HTTP success with an object containing a
+  `tokens` array. 404/other negative responses are recorded as explicit
+  negative evidence with the row left **UNVERIFIED** (never verified
+  availability); wrong-shape 200 and over-bound bodies also stay **UNVERIFIED**.
+  Tests cover the default-fixture 404 JSON, wrong-shape 200, over-bound body,
+  and valid-success cases, and the aggregate tokenize row preserves
+  **UNVERIFIED** when evidence is missing.
 
 ### Specification discrepancies (left for specification owners)
 
