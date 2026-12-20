@@ -18,13 +18,16 @@ Make the interface responsive by design, not by shrinking the desktop layout.
 - **Wide content**: code blocks and tables scroll inside themselves. The page has no horizontal scroll at any width.
 
 ## Checks (Playwright device emulation + component tests)
+
 At a phone width (390×844), a tablet/intermediate width (820×1180 and the exact breakpoint ±1 px), and a wide desktop (1440×900):
 drawer focus trap and restoration; composer visible with a simulated keyboard (a reduced visual viewport); orientation change; overlays at the viewport edges; no horizontal page scroll with wide code blocks; streaming while scrolled up keeps position; touch target sizes (automated check on interactive elements).
 
 ## Out of scope
+
 Native packaging, offline/PWA, push notifications, final visual polish, uploads UI (Phase 11 handles its own responsive behavior).
 
 ## Acceptance
+
 All gates pass, and the layout behaves intentionally at all three sizes. The phase report includes screenshots from the Playwright runs at each size.
 
 Commit: `feat(phase-10): responsive layout and mobile interaction model`

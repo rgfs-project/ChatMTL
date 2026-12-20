@@ -21,13 +21,13 @@ The plan captured design decisions at a point in time. During the build, the use
 
 ## What Changed
 
-| Plan Said | User Actually Wanted | Result |
-|-----------|---------------------|--------|
-| Zero borders, flat design | Apple-style, outlines, seams | 15+ style commits exploring the space |
-| AI company references | Apple/macOS patterns | Blue accents, notification toasts |
-| Icon rail sidebar | Expanded sidebar with labels | Sidebar geometry went through iterations |
-| Phase-gated development | Direct to main, iterative | No phase branches or tags |
-| Extensions after core | Features as they came up | ZIM, image viewer, command palette built early |
+| Plan Said                 | User Actually Wanted         | Result                                         |
+| ------------------------- | ---------------------------- | ---------------------------------------------- |
+| Zero borders, flat design | Apple-style, outlines, seams | 15+ style commits exploring the space          |
+| AI company references     | Apple/macOS patterns         | Blue accents, notification toasts              |
+| Icon rail sidebar         | Expanded sidebar with labels | Sidebar geometry went through iterations       |
+| Phase-gated development   | Direct to main, iterative    | No phase branches or tags                      |
+| Extensions after core     | Features as they came up     | ZIM, image viewer, command palette built early |
 
 ---
 
@@ -83,34 +83,39 @@ Both the older app and the current build set theme before first paint via inline
 Ran `ui-clutter-check` skill against the codebase and preview screenshots. Findings:
 
 ### Nested Containers
-| Location | Issue | Fix |
-|----------|-------|-----|
-| Settings dialog | Modal → panel → nav + stacked cards (3 levels) | One panel, dividers between sections |
-| Chat view | Sidebar card → rows; bubble → nested code block | Assistant messages on background, no bubble |
-| `SettingsList.tsx` | `SettingsGroup` → `panel` → rows | Dividers instead of panel container |
+
+| Location           | Issue                                           | Fix                                         |
+| ------------------ | ----------------------------------------------- | ------------------------------------------- |
+| Settings dialog    | Modal → panel → nav + stacked cards (3 levels)  | One panel, dividers between sections        |
+| Chat view          | Sidebar card → rows; bubble → nested code block | Assistant messages on background, no bubble |
+| `SettingsList.tsx` | `SettingsGroup` → `panel` → rows                | Dividers instead of panel container         |
 
 ### ALL-CAPS Labels
-| Location | Issue | Fix |
-|----------|-------|-----|
+
+| Location        | Issue                             | Fix                                     |
+| --------------- | --------------------------------- | --------------------------------------- |
 | Settings dialog | Section group headers in ALL-CAPS | Sentence case ("Account" not "ACCOUNT") |
 
 ### Dot Separators
-| Location | Issue | Fix |
-|----------|-------|-----|
-| `ModelSelector.tsx:48` | `metaParts.join(' · ')` — "128K tokens · No vision" | Separate labeled lines or chips |
-| `ModelSelector.tsx:89-91` | `' · stale'`, `' · unavailable'` appended to name | Separate status indicator |
+
+| Location                  | Issue                                               | Fix                             |
+| ------------------------- | --------------------------------------------------- | ------------------------------- |
+| `ModelSelector.tsx:48`    | `metaParts.join(' · ')` — "128K tokens · No vision" | Separate labeled lines or chips |
+| `ModelSelector.tsx:89-91` | `' · stale'`, `' · unavailable'` appended to name   | Separate status indicator       |
 
 ### Too Many Colours
-| Metric | Count | Target |
-|--------|-------|--------|
-| Unique hex values in `tokens.css` | 35 | ~15 |
-| CSS custom properties | 115 | ~40 |
-| Blue shades | 4 | 2 |
-| Red shades | 5 | 3 |
+
+| Metric                            | Count | Target |
+| --------------------------------- | ----- | ------ |
+| Unique hex values in `tokens.css` | 35    | ~15    |
+| CSS custom properties             | 115   | ~40    |
+| Blue shades                       | 4     | 2      |
+| Red shades                        | 5     | 3      |
 
 **Fix**: 3 shades per color family: super-light, regular, super-dark. No in-between values.
 
 ### Bonus Findings
+
 - **Stale comment**: `tokens.css` says "warm orange" but accent is `#0a84ff` (blue)
 - **Shadows present**: `--shadow-pop` and `--shadow-modal` despite "flat design" direction
 - **No excessive subheaders**: Heading hierarchy is clean ✅
@@ -121,12 +126,12 @@ Ran `ui-clutter-check` skill against the codebase and preview screenshots. Findi
 
 **Screenshot 2 — Chat view (CRITICAL COLOR CLASH)**:
 
-| Region | Color |
-|--------|-------|
-| Sidebar | Bright green |
-| Title bar | Brown/olive |
-| Chat area | Dark red/maroon |
-| Composer | Blue |
+| Region      | Color                                     |
+| ----------- | ----------------------------------------- |
+| Sidebar     | Bright green                              |
+| Title bar   | Brown/olive                               |
+| Chat area   | Dark red/maroon                           |
+| Composer    | Blue                                      |
 | User bubble | Dark red (same as chat area, no contrast) |
 
 Four completely unrelated background colors on one screen. Likely a theme token bug or hardcoded values outside the token system.
@@ -147,12 +152,12 @@ Four completely unrelated background colors on one screen. Likely a theme token 
 └──────────────┴──────────────────────────────────┘
 ```
 
-| Region | Elements |
-|--------|----------|
-| **Sidebar** | App title + toggle, New chat, Search, "Chats" header, conversation rows (hover `···` menu), user avatar + name |
-| **Title Bar** | Conversation title (left), actions menu `···` (right) |
-| **Chat Area** | Assistant messages (left, no bubble), user messages (right, bubble), code blocks, reasoning |
-| **Composer** | `+` attach, text input, model selector + chevron, send button (circle, up-arrow) |
+| Region        | Elements                                                                                                       |
+| ------------- | -------------------------------------------------------------------------------------------------------------- |
+| **Sidebar**   | App title + toggle, New chat, Search, "Chats" header, conversation rows (hover `···` menu), user avatar + name |
+| **Title Bar** | Conversation title (left), actions menu `···` (right)                                                          |
+| **Chat Area** | Assistant messages (left, no bubble), user messages (right, bubble), code blocks, reasoning                    |
+| **Composer**  | `+` attach, text input, model selector + chevron, send button (circle, up-arrow)                               |
 
 All four regions use the same 3-tier surface system. No exceptions.
 
@@ -205,15 +210,15 @@ The build AI must define ALL design tokens BEFORE writing any UI code.
 
 ### Pre-Build Checklist
 
-| Token Category | Requirement |
-|----------------|-------------|
-| **Colors** | 3 shades per family: super-light, regular, super-dark |
-| **Button sizes** | Define ALL sizes upfront (sm, md, lg) |
-| **Text sizes** | Define the full type scale (xs through xl) |
-| **Spacing** | Define the spacing scale (all steps) |
-| **Border radius** | Max 3 values (sm, md, full) |
-| **Icon sizes** | Define icon dimensions (sm, md, lg) |
-| **Control heights** | Consistent interactive element heights |
+| Token Category      | Requirement                                           |
+| ------------------- | ----------------------------------------------------- |
+| **Colors**          | 3 shades per family: super-light, regular, super-dark |
+| **Button sizes**    | Define ALL sizes upfront (sm, md, lg)                 |
+| **Text sizes**      | Define the full type scale (xs through xl)            |
+| **Spacing**         | Define the spacing scale (all steps)                  |
+| **Border radius**   | Max 3 values (sm, md, full)                           |
+| **Icon sizes**      | Define icon dimensions (sm, md, lg)                   |
+| **Control heights** | Consistent interactive element heights                |
 
 ### Rules
 
@@ -236,40 +241,49 @@ The AI must show the token file before writing components. If it doesn't exist, 
 ## First Paint and Loading — No-Flash Rules
 
 ### Static App Frame
+
 - `index.html` contains a static app frame (rail, title bar, empty main) matching the React shell's markup
 - A test renders the shell and compares it to `index.html` — they cannot drift
 - No centred wordmark or boot screen
 
 ### CSS Loading
+
 - All CSS needed by the frame is linked in `index.html`'s `<head>`, after the inline theme script
 - Never import app CSS only from `main.tsx`
 
 ### Theme Before Paint
+
 - Inline theme script sets `data-theme`, `color-scheme`, and html background before any stylesheet loads
 
 ### Auth Unknown State
+
 - While auth is "unknown", render the neutral frame only
 - Never render sign-in form or signed-in UI until session resolves
 - Network errors and 5xx on session check retry behind the frame
 - Only a 401 shows sign-in
 
 ### Loading States
+
 - Every loading state (skeletons, "Loading…" notes, placeholder rows) gated by `useDelayedFlag(…, 200)`
 - Data arriving within 200ms paints with no loading frame
 
 ### Data Caching
+
 - `useResource` keeps last good data per path, starts from it on remount, refetches in background
 - Admin GET paths prefetched when settings dialog opens
 
 ### Dialog Animation
+
 - Dialogs already open on page load render with no enter animation
 - Only user-initiated opens animate
 
 ### Motion Preservation
+
 - Keep smooth scroll on send as specified
 - A motion fix may not remove specified motion
 
 ### INV-32: No Flash States
+
 No screen state lasts one or two frames on cold load, reload, conversation switch, settings section switch, or opening settings. Enforced by a Playwright frame sampler that fails on any DOM state visible for fewer than 3 consecutive frames.
 
 ---
@@ -278,18 +292,18 @@ No screen state lasts one or two frames on cold load, reload, conversation switc
 
 The build AI must load and apply these skills during planning, before writing code:
 
-| When | Skill | What It Catches |
-|------|-------|-----------------|
-| Before UI work | `ui-clutter-check` | Nested containers, ALL-CAPS, dot separators, too many colors |
-| Before UI work | `frontend-design` | AI-generated design tells, typography defaults |
-| Before UI work | `accessibility-review` | WCAG violations, contrast, focus management |
-| Before coding | `architecture` | ADR for tech choices, trade-off documentation |
-| Before coding | `system-design` | Requirements, scaling, component boundaries |
-| Before coding | `testing-strategy` | Test pyramid, coverage gaps |
-| During coding | `code-review` | Security, performance, correctness |
-| Before ship | `deploy-checklist` | Pre-deployment verification |
-| After issues | `debug` | Structured debugging, root cause |
-| After issues | `tech-debt` | Prioritized remediation |
+| When           | Skill                  | What It Catches                                              |
+| -------------- | ---------------------- | ------------------------------------------------------------ |
+| Before UI work | `ui-clutter-check`     | Nested containers, ALL-CAPS, dot separators, too many colors |
+| Before UI work | `frontend-design`      | AI-generated design tells, typography defaults               |
+| Before UI work | `accessibility-review` | WCAG violations, contrast, focus management                  |
+| Before coding  | `architecture`         | ADR for tech choices, trade-off documentation                |
+| Before coding  | `system-design`        | Requirements, scaling, component boundaries                  |
+| Before coding  | `testing-strategy`     | Test pyramid, coverage gaps                                  |
+| During coding  | `code-review`          | Security, performance, correctness                           |
+| Before ship    | `deploy-checklist`     | Pre-deployment verification                                  |
+| After issues   | `debug`                | Structured debugging, root cause                             |
+| After issues   | `tech-debt`            | Prioritized remediation                                      |
 
 **Enforcement**: Add this table to the build repo's README.md or guidance file so every session reads it first.
 
@@ -298,13 +312,16 @@ The build AI must load and apply these skills during planning, before writing co
 ## What the Next Session Should Do
 
 ### Immediate:
+
 1. Port intent prefetch — 120ms hover, max 2 in-flight
 2. Remove dialog close animation — unmount at once
 
 ### Architectural:
+
 3. SSR or data injection — if reloads should show the finished screen
 
 ### Process:
+
 4. Accept that the plan evolves — update it when direction changes
 5. Design tokens live with the code, not in a separate repo
 
@@ -312,10 +329,10 @@ The build AI must load and apply these skills during planning, before writing co
 
 ## Lessons
 
-| Lesson | Detail |
-|--------|--------|
-| Plans are snapshots | Preferences evolve during building. Update the plan. |
-| SSR prevents flicker | Browser-only apps always have some load-in. |
-| Prefetch is cheap UX | 120ms hover eliminates perceived latency. |
-| Dialogs don't need animation | "There or not" is faster and cleaner. |
-| Separate plan/build repos create drift | The plan becomes stale immediately. |
+| Lesson                                 | Detail                                               |
+| -------------------------------------- | ---------------------------------------------------- |
+| Plans are snapshots                    | Preferences evolve during building. Update the plan. |
+| SSR prevents flicker                   | Browser-only apps always have some load-in.          |
+| Prefetch is cheap UX                   | 120ms hover eliminates perceived latency.            |
+| Dialogs don't need animation           | "There or not" is faster and cleaner.                |
+| Separate plan/build repos create drift | The plan becomes stale immediately.                  |

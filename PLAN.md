@@ -28,6 +28,7 @@ Based on reference interfaces (ChatGPT, Gemini, Mistral Le Chat, Arena), the fol
 ### 1. Application Shell & Layout
 
 #### Desktop Layout (Phase 7)
+
 - **Fixed header bar** spanning full width:
   - Application logo/brand mark (left)
   - Sidebar collapse/expand toggle
@@ -49,6 +50,7 @@ Based on reference interfaces (ChatGPT, Gemini, Mistral Le Chat, Arena), the fol
 ### 2. Sidebar Components
 
 #### Conversation List
+
 - Scrollable list of conversation items
 - Each item shows:
   - Conversation title (truncated with ellipsis)
@@ -60,11 +62,13 @@ Based on reference interfaces (ChatGPT, Gemini, Mistral Le Chat, Arena), the fol
 - Malformed conversation indicator (warning icon + "Corrupted" label)
 
 #### Navigation Section
+
 - Search conversations (icon + input or modal trigger)
 - Settings link
 - Admin link (visible only to admin users)
 
 #### User Section (bottom of sidebar)
+
 - User avatar or initial
 - Username display
 - Logout button
@@ -73,11 +77,13 @@ Based on reference interfaces (ChatGPT, Gemini, Mistral Le Chat, Arena), the fol
 ### 3. Transcript Area (Message Display)
 
 #### Message Bubbles
+
 - **User messages**: Right-aligned, distinct background color (light blue/lavender in light theme, dark grey in dark theme), user avatar, max-width ~70%
 - **Assistant messages**: Left-aligned, no bubble background (transparent), assistant avatar/icon, markdown-rendered content, max-width ~85%
 - **System messages**: Centered, muted styling, smaller text
 
 #### Message Content
+
 - **Markdown rendering** with:
   - Syntax-highlighted code blocks with horizontal scroll (never page scroll)
   - Copy button on code blocks (appears on hover)
@@ -88,43 +94,47 @@ Based on reference interfaces (ChatGPT, Gemini, Mistral Le Chat, Arena), the fol
   - Inline code with monospace font and subtle background
 
 #### Reasoning Display
+
 - Collapsible `<details>` element above assistant response
 - Summary text: "Thinking" (animated shimmer) → "Thought for Ns" or "Worked for Ns" (static)
 - Grey text with subtle shimmer animation during streaming (CSS-only, respects `prefers-reduced-motion`)
 - Reasoning body in distinct visual style (muted, italic or different background)
 
 #### Message Action Buttons
+
 Displayed below each assistant message on hover (desktop) or always visible (mobile):
 
-| Action | Icon | Description |
-|--------|------|-------------|
-| Copy | Clipboard | Copies raw markdown to clipboard, shows "Copied!" toast |
-| Regenerate | Refresh/rotate | Re-runs the generation with same prompt |
-| Thumbs up | Thumb up | Positive feedback (optional) |
-| Thumbs down | Thumb down | Negative feedback (optional) |
-| Share | Share/export | Export conversation or message (optional) |
-| More | Three dots | Overflow menu: Edit, Delete, View raw markdown |
+| Action      | Icon           | Description                                             |
+| ----------- | -------------- | ------------------------------------------------------- |
+| Copy        | Clipboard      | Copies raw markdown to clipboard, shows "Copied!" toast |
+| Regenerate  | Refresh/rotate | Re-runs the generation with same prompt                 |
+| Thumbs up   | Thumb up       | Positive feedback (optional)                            |
+| Thumbs down | Thumb down     | Negative feedback (optional)                            |
+| Share       | Share/export   | Export conversation or message (optional)               |
+| More        | Three dots     | Overflow menu: Edit, Delete, View raw markdown          |
 
 #### Message Status Indicators
 
-| Status | Visual | Description |
-|--------|--------|-------------|
-| `pending` | Grey dot pulse | Waiting for provider |
-| `streaming` | Animated indicator | Tokens arriving |
-| `complete` | None (normal) | Finished successfully |
-| `cancelled` | Grey badge "Cancelled" | User stopped generation |
-| `failed` | Red badge "Failed" + retry button | Provider error |
-| `timed_out` | Amber badge "Timed out" | Provider timeout |
-| `interrupted` | Grey badge "Interrupted" | Server restart during generation |
+| Status        | Visual                            | Description                      |
+| ------------- | --------------------------------- | -------------------------------- |
+| `pending`     | Grey dot pulse                    | Waiting for provider             |
+| `streaming`   | Animated indicator                | Tokens arriving                  |
+| `complete`    | None (normal)                     | Finished successfully            |
+| `cancelled`   | Grey badge "Cancelled"            | User stopped generation          |
+| `failed`      | Red badge "Failed" + retry button | Provider error                   |
+| `timed_out`   | Amber badge "Timed out"           | Provider timeout                 |
+| `interrupted` | Grey badge "Interrupted"          | Server restart during generation |
 
 ### 4. Composer (Message Input)
 
 #### Desktop Composer
+
 - **Position**: Fixed at bottom of transcript area, full width of content area
 - **Appearance**: Rounded rectangle input field with subtle border/shadow
 - **Placeholder**: "Send a message..." or "Ask anything..."
 
 #### Composer Elements (left to right):
+
 1. **Attach button** (+ icon) — opens file picker, drag-and-drop target
 2. **Text input area** — auto-expanding textarea (1-10 lines before scroll)
 3. **Model selector** — dropdown showing current `(provider, model)`, grouped by provider
@@ -132,6 +142,7 @@ Displayed below each assistant message on hover (desktop) or always visible (mob
 5. **Stop button** — replaces send during generation (square icon)
 
 #### Composer States
+
 - **Default**: Empty input, send disabled
 - **Typing**: Send enabled, character count (if near limit)
 - **Generating**: Input disabled, stop button visible, "Generation in progress" hint
@@ -139,6 +150,7 @@ Displayed below each assistant message on hover (desktop) or always visible (mob
 - **Drag-and-drop active**: Dashed border, overlay text "Drop files to attach"
 
 #### Keyboard Shortcuts
+
 - `Enter` — Send message
 - `Shift+Enter` — New line
 - `Escape` — Cancel generation (when generating)
@@ -147,25 +159,30 @@ Displayed below each assistant message on hover (desktop) or always visible (mob
 ### 5. Streaming & Real-time UI
 
 #### Thinking Indicator
+
 Three states during generation:
 
 **State 1: Thinking (before first token)**
+
 - Animated ellipsis or shimmer effect
 - Text: "Thinking" with animated dots
 - Grey color, subtle pulse or gradient sweep animation
 - CSS-only animation, respects `prefers-reduced-motion`
 
 **State 2: Reasoning (if model supports it)**
+
 - Collapsible `<details>` element
 - Summary: "Thinking" (animated shimmer across letters using CSS gradient)
 - Body: Live reasoning text in muted/italic style
 - Auto-collapses when answer begins
 
 **State 3: Duration (after completion)**
+
 - Text: "Worked for 5s" or "Thought for 12s"
 - Static grey text, no animation
 
 #### Thinking Animation (CSS-only)
+
 ```
 - Grey text with soft bright band sweeping left-to-right
 - CSS: linear-gradient(grey, primary, grey), background-size: 250%
@@ -176,12 +193,14 @@ Three states during generation:
 ```
 
 #### Streaming Text
+
 - Tokens appear incrementally without layout shift
 - Auto-scroll only when user is "pinned" to bottom (within ~50px threshold)
 - "Jump to latest" button appears when scrolled up during streaming
 - Scroll position preserved when user manually scrolls
 
 #### Push-Up Behavior
+
 - On send: user message scrolls to top of transcript (smooth, instant under reduced motion)
 - Spacer added after last turn: `transcript height - user message - live reply` (min 0)
 - As reply grows, spacer shrinks — nothing on screen moves
@@ -190,6 +209,7 @@ Three states during generation:
 ### 6. Authentication Screens (Phase 4)
 
 #### Login Screen
+
 - Centered card on plain background
 - Username/email input
 - Password input (with show/hide toggle)
@@ -198,6 +218,7 @@ Three states during generation:
 - Error message area (inline, red text)
 
 #### Registration Screen (when enabled)
+
 - Username input (with validation hints: 3-32 chars, lowercase, etc.)
 - Password input + confirm password
 - Password strength indicator
@@ -205,6 +226,7 @@ Three states during generation:
 - "Back to login" link
 
 #### Session Expired Modal
+
 - Overlay modal: "Session expired"
 - "Log in again" button
 - Preserves composer draft in memory
@@ -212,15 +234,18 @@ Three states during generation:
 ### 7. Admin Dashboard (Phase 9)
 
 #### Admin Layout
+
 - Same shell as user UI, but with admin navigation section
 - Tabbed interface: Users | Providers | Models | Settings | Audit
 
 #### Users Tab
+
 - Table: Username, Role, Status, Created, Conversations count, Actions
 - "Create user" button (modal with username + temporary password)
 - Row actions: Edit role, Reset password, Disable/Enable, Delete (with typed confirmation)
 
 #### Providers Tab
+
 - List of configured providers
 - Each card shows: Name, URL, Status (connected/error), Models count
 - "Add provider" button
@@ -228,16 +253,19 @@ Three states during generation:
 - API key field (write-only, shows "••••••••" if set)
 
 #### Models Tab
+
 - Grouped by provider
 - Toggle visibility per model
 - "Refresh discovery" button per provider
 
 #### Settings Tab
+
 - Registration mode toggle (open/closed)
 - Default model selector
 - Attachment limits (size, count, quota)
 
 #### Audit Log Tab
+
 - Reverse-chronological list of admin actions
 - Filter by action type, user, date range
 - Entry: timestamp, actor, action, target, outcome
@@ -247,6 +275,7 @@ Three states during generation:
 #### Breakpoint: < 768px
 
 #### Mobile Sidebar
+
 - Hidden by default, slides in as modal drawer from left
 - Backdrop overlay (semi-transparent black)
 - Focus trap within drawer
@@ -254,44 +283,52 @@ Three states during generation:
 - Focus restored to trigger on close
 
 #### Mobile Composer
+
 - Stays visible above on-screen keyboard
 - Uses `dvh`/`svh` units and `interactive-widget=resizes-content`
 - Safe area insets respected (`env(safe-area-inset-bottom)`)
 - Attach button and send button remain accessible
 
 #### Mobile Message Display
+
 - Full-width message bubbles (less horizontal padding)
 - Code blocks scroll horizontally within themselves
 - Images max-width: 100%
 
 #### Touch Targets
+
 - All interactive elements minimum 44×44 CSS pixels
 - No hover-only functionality (all hover states have focus/active equivalents)
 
 ### 9. Visual Design System (Phase 14)
 
 #### Color Tokens
+
 - **Light theme**: White backgrounds, dark text, subtle grey borders
 - **Dark theme**: Dark grey/black backgrounds, light text, subtle borders
 - **Accent color**: Primary brand color for buttons, links, active states
 - **Semantic colors**: Success (green), Warning (amber), Error (red), Info (blue)
 
 #### Typography
+
 - **Font stack**: System UI fonts (`-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto...`)
 - **Monospace**: `ui-monospace, "SF Mono", "Cascadia Code", "Roboto Mono", monospace`
 - **Scale**: 12px (caption), 14px (body small), 16px (body), 18px (heading small), 24px (heading)
 - **Line length**: ~65-75ch for prose readability
 
 #### Spacing
+
 - Consistent scale: 4px, 8px, 12px, 16px, 24px, 32px, 48px
 - Used for padding, margins, gaps
 
 #### Motion
+
 - Subtle transitions (150-200ms ease) for: hover states, dropdown opens, modal appearances
 - All animations respect `prefers-reduced-motion`
 - No layout-shifting animations
 
 #### Icons
+
 - Lucide icon library throughout
 - Consistent sizes: 16px (inline), 20px (buttons), 24px (navigation)
 - Stroke width: 2px
@@ -299,18 +336,21 @@ Three states during generation:
 ### 10. Accessibility Requirements (WCAG 2.2 AA)
 
 #### Keyboard Navigation
+
 - All interactive elements focusable and activatable via keyboard
 - Visible focus indicators (outline or ring)
 - Logical tab order
 - Skip links for main content
 
 #### Screen Readers
+
 - Semantic HTML (nav, main, article, etc.)
 - ARIA labels for icon-only buttons
 - Live region for streaming announcements ("Assistant is responding", "Response complete")
 - Alt text for images
 
 #### Visual
+
 - Color contrast ≥ 4.5:1 for text, ≥ 3:1 for UI components
 - No information conveyed by color alone
 - Text resizable up to 200% without loss of functionality
@@ -318,51 +358,56 @@ Three states during generation:
 ### 11. Empty & Error States
 
 #### Empty States
+
 - **No conversations**: Illustration + "Start your first conversation" + New button
 - **No models available**: "No models configured" + link to settings (admin) or contact admin
 - **No search results**: "No conversations match your search"
 - **New conversation**: Centered welcome "Where should we begin?" with suggestion chips
 
 #### Error States
+
 - **Network error**: Inline banner with retry button
 - **Generation failed**: Message bubble with error status + retry button
 - **Malformed conversation**: Warning banner + "Delete conversation" option only
 
 #### Loading States
+
 - Skeleton screens for conversation list, messages (no layout shift)
 - Spinner for button actions
 - Progress bar for file uploads
 
 ### 12. Responsive Behavior Summary
 
-| Element | Desktop (>1024px) | Tablet (768-1024px) | Mobile (<768px) |
-|---------|------------------|---------------------|-----------------|
-| Sidebar | Fixed, 280px | Collapsible, 64px icon-only | Hidden, drawer overlay |
-| Message max-width | 70% (user), 85% (assistant) | 80%/90% | 90%/95% |
-| Composer | Full width, centered | Full width | Full width, safe-area aware |
-| Action buttons | On hover | Always visible | Always visible, larger |
-| Model selector | Dropdown | Dropdown | Bottom sheet |
+| Element           | Desktop (>1024px)           | Tablet (768-1024px)         | Mobile (<768px)             |
+| ----------------- | --------------------------- | --------------------------- | --------------------------- |
+| Sidebar           | Fixed, 280px                | Collapsible, 64px icon-only | Hidden, drawer overlay      |
+| Message max-width | 70% (user), 85% (assistant) | 80%/90%                     | 90%/95%                     |
+| Composer          | Full width, centered        | Full width                  | Full width, safe-area aware |
+| Action buttons    | On hover                    | Always visible              | Always visible, larger      |
+| Model selector    | Dropdown                    | Dropdown                    | Bottom sheet                |
 
 ### 13. Animation & Motion Summary
 
-| Element | Animation | Reduced Motion |
-|---------|----------|----------------|
-| Thinking text | Shimmer sweep, 1.4s infinite | Static grey |
-| Message appear | Fade + slide up, 200ms | Instant |
-| Sidebar toggle | Slide, 200ms ease | Instant |
-| Dropdown open | Fade + scale, 150ms | Instant |
-| Toast notification | Slide in from bottom, 200ms | Instant |
-| Button hover | Background darken, 100ms | Instant |
-| Streaming cursor | Blink, 1s infinite | Hidden |
+| Element            | Animation                    | Reduced Motion |
+| ------------------ | ---------------------------- | -------------- |
+| Thinking text      | Shimmer sweep, 1.4s infinite | Static grey    |
+| Message appear     | Fade + slide up, 200ms       | Instant        |
+| Sidebar toggle     | Slide, 200ms ease            | Instant        |
+| Dropdown open      | Fade + scale, 150ms          | Instant        |
+| Toast notification | Slide in from bottom, 200ms  | Instant        |
+| Button hover       | Background darken, 100ms     | Instant        |
+| Streaming cursor   | Blink, 1s infinite           | Hidden         |
 
 ---
 
 ## Phase Overview
 
 ### Phase 1: Foundation (Week 1)
+
 **Goal**: Project setup, tooling, CI, and basic conventions
 
 **Deliverables**:
+
 - React 19 + Vite + TypeScript frontend
 - Node 22 + Express 5 + TypeScript backend
 - Shared types with `@shared/*` alias
@@ -379,9 +424,11 @@ Three states during generation:
 ---
 
 ### Phase 2: LLM Integration (Week 2)
+
 **Goal**: Connect to llama.cpp and stream responses
 
 **Deliverables**:
+
 - Provider interface (list models, stream chat, cancel)
 - Provider probe script (`scripts/probe-provider.ts`)
 - In-memory generation state machine
@@ -398,9 +445,11 @@ Three states during generation:
 ---
 
 ### Phase 3: Persistence (Week 3-4)
+
 **Goal**: Canonical Markdown conversation storage
 
 **Deliverables**:
+
 - Markdown parser/serializer (`formatVersion: 1`)
 - Atomic durable writes with fsync
 - Per-conversation locking
@@ -418,9 +467,11 @@ Three states during generation:
 ---
 
 ### Phase 4: Authentication (Week 5)
+
 **Goal**: Multi-user support with secure sessions
 
 **Deliverables**:
+
 - User accounts (`user.json` per user)
 - Argon2id password hashing
 - Server-side sessions (SHA-256 hashed tokens)
@@ -440,9 +491,11 @@ Three states during generation:
 ---
 
 ### Phase 5: Multi-Provider (Week 6)
+
 **Goal**: Support multiple LLM providers
 
 **Deliverables**:
+
 - Provider configuration (`_system/providers.json`)
 - Model discovery with caching (TTL, stale-while-revalidate)
 - SSRF protection (DNS rebinding, redirect blocking, private IP filtering)
@@ -457,9 +510,11 @@ Three states during generation:
 ---
 
 ### Phase 6: Production Streaming (Week 7)
+
 **Goal**: Reconnectable, production-grade streaming
 
 **Deliverables**:
+
 - Generation checkpoints (`_system/generations/`)
 - SSE replay with ring buffer (last 2000 events)
 - `Last-Event-ID` support with resync fallback
@@ -475,9 +530,11 @@ Three states during generation:
 ---
 
 ### Phase 7: Core UI (Week 8)
+
 **Goal**: Polished desktop chat interface
 
 **Deliverables**:
+
 - Fixed header bar with logo, sidebar toggle, user menu
 - Fixed left sidebar (collapsible, 280px/64px)
 - Conversation list with active states, timestamps, hover actions
@@ -500,9 +557,11 @@ Three states during generation:
 ---
 
 ### Phase 8: State & Loading (Week 9)
+
 **Goal**: Resilient client state management
 
 **Deliverables**:
+
 - Concurrent cold start (parallel requests)
 - Request lifecycle (abort, deduplication, stale rejection)
 - Optimistic updates with rollback (user message appears immediately)
@@ -519,9 +578,11 @@ Three states during generation:
 ---
 
 ### Phase 9: Admin Dashboard (Week 10)
+
 **Goal**: Administrative management
 
 **Deliverables**:
+
 - Admin navigation section in sidebar (visible to admins only)
 - Tabbed admin interface: Users | Providers | Models | Settings | Audit
 - Users tab: table with create, edit role, reset password, disable/delete
@@ -539,9 +600,11 @@ Three states during generation:
 ---
 
 ### Phase 10: Mobile (Week 11)
+
 **Goal**: Responsive mobile experience
 
 **Deliverables**:
+
 - Modal drawer sidebar (< 768px breakpoint)
 - Backdrop overlay with focus trap
 - Touch-friendly composer (keyboard-aware, `dvh`/`svh` units)
@@ -559,9 +622,11 @@ Three states during generation:
 ---
 
 ### Phase 11: Uploads (Week 12)
+
 **Goal**: File attachments
 
 **Deliverables**:
+
 - Attachment storage (`attachments/<uuid>/`)
 - Content sniffing (magic bytes, UTF-8 validation)
 - Image support (PNG, JPEG, WebP, GIF; SVG rejected)
@@ -584,9 +649,11 @@ Three states during generation:
 ---
 
 ### Phase 12: Security Hardening (Week 13)
+
 **Goal**: Security review and hardening
 
 **Deliverables**:
+
 - Rate limiting (login, register, generation, uploads)
 - Security headers (CSP, HSTS, etc.)
 - Resource limits (body size, concurrent connections)
@@ -601,9 +668,11 @@ Three states during generation:
 ---
 
 ### Phase 13: Testing & Reliability (Week 14)
+
 **Goal**: Complete test coverage and reliability proof
 
 **Deliverables**:
+
 - Invariant audit (mutation testing)
 - Complete E2E coverage (login, chat, streaming, attachments, admin)
 - Clean-checkout proof script
@@ -618,9 +687,11 @@ Three states during generation:
 ---
 
 ### Phase 14: Visual Polish (Week 15)
+
 **Goal**: Design refinement and accessibility
 
 **Deliverables**:
+
 - Design tokens (color, spacing, typography, motion)
 - Light and dark themes with `prefers-color-scheme`
 - No theme flash on load (resolved before first paint)
@@ -713,6 +784,7 @@ Phase 14 (Polish)
 ### Phase Completion Criteria
 
 Each phase is complete when:
+
 - [ ] All deliverables implemented
 - [ ] All quality gates pass
 - [ ] All invariants covered by tests
@@ -723,6 +795,7 @@ Each phase is complete when:
 ### Project Completion Criteria
 
 The project is complete when:
+
 - [ ] All 14 phases complete
 - [ ] All 28 invariants proven by tests
 - [ ] 10 consecutive full test suite runs pass

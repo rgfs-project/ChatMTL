@@ -25,6 +25,7 @@ Unsloth Studio's web search is a **server-side tool** that the LLM can invoke du
 **What it does**: Scrapes search engine HTML pages rather than using official APIs. No API keys, no quotas, no accounts.
 
 **How it works**:
+
 - Sends HTTP requests to search engine endpoints (e.g., `html.duckduckgo.com/html/`)
 - Parses HTML responses to extract results
 - Uses `primp` for browser TLS/HTTP2 fingerprint impersonation on some engines
@@ -46,6 +47,7 @@ _SEARCH_ENGINE_TIERS = (
 
 **Key insight — worker cap interaction**:
 `ddgs` runs `min(len(unique_providers), ceil(max_results/10)+1)` concurrent workers. This means:
+
 - With `max_results=5` → 2 workers → only first 2 engines in tier are queried
 - With `max_results=20` → 3 workers → first 3 engines queried
 - **Engines listed later may never be contacted** — tier order silently determines which engines are used
@@ -59,6 +61,7 @@ _SEARCH_ENGINE_TIERS = (
 A canonical policy module for server-side web tools. Key patterns:
 
 ### Domain Normalization
+
 - Lowercase, strip trailing dots
 - IDNA encoding for international domains
 - Rejects: control characters, backslashes, `/`, `@`, `?`, `#`, schemes, ports
@@ -66,6 +69,7 @@ A canonical policy module for server-side web tools. Key patterns:
 - Max 253 chars, validates each label against regex
 
 ### Policy Structure
+
 ```python
 {
     "allowedDomains": [],   # Max 100 entries
@@ -74,7 +78,9 @@ A canonical policy module for server-side web tools. Key patterns:
 ```
 
 ### URL Validation (`check_url_access`)
+
 Returns `(allowed, reason, canonical_hostname)`:
+
 - Only `http`/`https` schemes allowed
 - Rejects URL credentials (`user:pass@host`)
 - Rejects encoded hostnames (`%` in netloc)
@@ -82,17 +88,22 @@ Returns `(allowed, reason, canonical_hostname)`:
 - Checks hostname against allow/block policy
 
 ### Domain Matching
+
 - Exact match or subdomain: `hostname == domain or hostname.endswith(f".{domain}")`
 - Blocked domains checked first, then allowed list
 
 ### Search Query Scoping (`scope_search_query`)
+
 When an allow-list is active, appends `site:` filters to the query:
+
 - Max 8 `site:` filters (most engines stop honoring beyond this)
 - Rotates the window by query hash (CRC32) so all allowed domains stay reachable
 - Example: `query (site:example.com OR site:other.com)`
 
 ### Prompt Injection (`website_policy_prompt`)
+
 Injects policy instructions into the system prompt so the model knows the constraints:
+
 > "Website access limits are enforced by the application. Only search or fetch these domains... Blocked search results are unavailable; do not try to work around these limits."
 
 ---
@@ -102,28 +113,32 @@ Injects policy instructions into the system prompt so the model knows the constr
 Pattern for handling image results securely:
 
 ### Opaque ID + Thumbnail Proxy
+
 - Neither the model nor the browser ever sees the original image URL
 - Server generates opaque 12-hex-char IDs
 - Server fetches, validates, resizes, and caches thumbnails
 - Browser receives a proxy URL with the opaque ID
 
 ### Limits
-| Parameter | Value |
-|-----------|-------|
-| Max images per search | 6 |
-| Max thumbnail bytes | 3 MB |
-| Thumbnail edge | 320 px |
-| Max image pixels | 6,000,000 (decompression bomb protection) |
-| Allowed formats | JPEG, PNG, GIF, WEBP |
-| Fetch timeout | 10 s |
-| Max concurrent fetches | 4 |
+
+| Parameter              | Value                                     |
+| ---------------------- | ----------------------------------------- |
+| Max images per search  | 6                                         |
+| Max thumbnail bytes    | 3 MB                                      |
+| Thumbnail edge         | 320 px                                    |
+| Max image pixels       | 6,000,000 (decompression bomb protection) |
+| Allowed formats        | JPEG, PNG, GIF, WEBP                      |
+| Fetch timeout          | 10 s                                      |
+| Max concurrent fetches | 4                                         |
 
 ### Cache Strategy
+
 - Registry TTL: 24 hours, max 2000 entries
 - Cache directory persists beyond registry (reopened chats keep pictures)
 - Generation-based cache invalidation for race-safe clearing
 
 ### SSRF Protection
+
 - Pre-filter: reject `localhost`, `.local`, `.internal` hostnames
 - Fetch re-resolves DNS and pins the connection to the validated IP
 
@@ -143,6 +158,7 @@ From docs and issue discussions:
 ## 7. Auto Compaction (Related Finding)
 
 Unsloth Studio has **auto compaction** — when a chat fills its context window:
+
 - Older turns (including earlier web search results) move to a **searchable archive**
 - The model can still look them up when needed
 - This is a "rolling context window" approach
@@ -156,26 +172,31 @@ This is directly relevant to our Phase 19 (Auto Compaction) planning.
 From GitHub issues #16664, #12638, #5806:
 
 ### Issue: DuckDuckGo anti-bot detection
+
 - `ddgs` sends only a random `User-Agent` (often mobile)
 - DuckDuckGo returns HTTP 202 (anti-bot page) without proper `Accept` header
 - Fix: desktop UA + `Accept: text/html` header required
 - `ddgs`'s TLS/HTTP2 fingerprint randomization may increase anomaly score
 
 ### Issue: No per-request timeout cap
+
 - Per-request socket timeout bounded only by remaining tool budget
 - A single dead engine can consume the entire 600s budget
 - **Lesson**: Cap per-engine timeout independently (e.g., 8-10s per engine hop)
 
 ### Issue: No partial results
+
 - If any engine in the worker set hangs, all results are discarded
 - **Lesson**: Return partial results from live engines even when others fail
 
 ### Issue: Silent failures
+
 - When all engines fail, user only sees "No results found."
 - No per-engine status (HTTP codes, exceptions) surfaced
 - **Lesson**: Surface per-engine diagnostics in logs and optionally in tool results
 
 ### Issue: Engine deprecation
+
 - Newer `ddgs` versions disabled Yandex, Google, Bing due to anti-bot measures
 - **Lesson**: Don't hard-depend on specific engines; make backends pluggable
 

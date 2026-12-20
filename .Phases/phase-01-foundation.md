@@ -9,30 +9,36 @@ Establish the React/TypeScript/Vite frontend, Node/Express/TypeScript backend, s
 ## In scope
 
 ### Stack
+
 - React 19 + TypeScript + Vite frontend; Node 22 + Express 5 + TypeScript backend; clear client/server separation.
 - `shared/` for types used by both sides; `@shared/*` alias working in Vite, the server build, and Vitest.
 - TypeScript strict mode, ESLint 9 flat config, Prettier 3.
 - Node 22 via `.nvmrc` and `engines`.
 
 ### Configuration
+
 - One config module that validates the environment once at boot and fails fast with a clear message: `PORT`, `DATA_DIR`, `NODE_ENV`, `LOG_LEVEL`.
 - `.env.example` lists every supported variable with safe defaults and comments.
 
 ### HTTP conventions (contracts §5)
+
 - JSON body size limit.
 - Canonical error contract, shared `ErrorCode` enum (Phase 1 codes only: `VALIDATION`, `NOT_FOUND`, `PAYLOAD_TOO_LARGE`, `INTERNAL`), `AppError`, and error middleware with explicit mappings. Unhandled errors become `INTERNAL` without exposing internals.
 - **Request validation helper** (Zod or equivalent) that rejects unknown fields, and the **response DTO convention**, established now even though there are few routes, so that later phases follow them rather than retrofitting.
 - Express 5 native async error handling; no wrapper libraries.
 
 ### Endpoint and UI
+
 - `GET /api/health` → `{ status: "ok", version }`. Public. Exposes no environment values, paths, or dependency versions.
 - Frontend page that calls health and shows loading / error / result states.
 - Vite dev proxy for `/api`.
 
 ### Logging
+
 - Structured logger with levels; a redaction list for headers/fields named like secrets, tokens, cookies, and passwords, even though none exist yet.
 
 ### Tooling
+
 - Scripts: `dev`, `dev:client`, `dev:server`, `build`, `preview`, `start`, `test`, `test:watch`, `typecheck`, `lint`, `format`, `format:check`, `verify`.
 - Vitest + Supertest with meaningful tests (error mapping, unknown-field rejection, health shape, 404 shape, oversized body → `PAYLOAD_TOO_LARGE`).
 - `verify` script: builds, starts the real server on an ephemeral port with a temporary `DATA_DIR`, then checks health 200 + body shape, unknown route → canonical 404, and clean shutdown.
@@ -42,6 +48,7 @@ Establish the React/TypeScript/Vite frontend, Node/Express/TypeScript backend, s
 - **`npm audit --omit=dev`** in CI, blocking on critical/high severity findings.
 
 ### Repository hygiene
+
 - `.gitignore` excludes `.env`, `node_modules`, build output, and everything in `data/` except `data/.gitkeep`.
 - `README.md`: prerequisites, install, run, test, build, layout, architecture intent.
 - `ARCHITECTURE.md`: in-scope invariants filled in; later sections present and marked "N/A until Phase N"; the invariant table from contracts §8 with INV-01 to INV-03 mapped to tests and the rest marked pending.

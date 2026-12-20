@@ -28,15 +28,19 @@ A concrete security review and hardening pass across everything built in Phases 
 - **Load testing**: Add k6 or Artillery load tests (`npm run test:load`). Test SSE connection limits (100 concurrent/user, 500 global), concurrent generation limits, memory under load, file descriptor limits. Document breaking points. Optional (non-blocking) CI job.
 
 ## Exceptions
+
 Every unresolved finding is recorded in `SECURITY.md` with: affected requirement, reason unresolved, risk, compensating control, and remediation plan.
 
 ## Required tests
+
 Session fixation; privilege-change rotation; CSRF on all state-changing routes; unknown-field rejection on all routes; DTO leakage; SSRF (including rebinding and redirect); model validation; traversal across all path constructors; upload attacks (spoofed type, SVG, polyglot, oversized dimensions); rate limiting; request/connection/concurrency limits; security headers and CSP on HTML, API, and attachment responses; error leakage; log leakage; secret exposure with sentinels; a backup → restore round trip.
 
 ## Out of scope
+
 New features. Distributed rate limiting.
 
 ## Acceptance
+
 The security review section in `ARCHITECTURE.md` (or `SECURITY.md`) is complete; all exceptions are documented; all hardening tests pass.
 
 Commit: `chore(phase-12): security hardening, rate limits, csp, dependency audit`

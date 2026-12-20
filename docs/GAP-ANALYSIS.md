@@ -5,18 +5,18 @@
 
 ## Summary
 
-| # | Gap | Skill | Severity | Addressed In |
-|---|-----|-------|----------|-------------|
-| 1 | No visual regression testing | Testing | 🟡 Major | Phase 7 update |
-| 2 | Component state documentation | Design System | 🟡 Major | Phase 7 update |
-| 3 | Z-index/breakpoint tokens | Design System | 🟢 Minor | Phase 14 update |
-| 4 | Rate limiting delayed to Phase 12 | Code Review | 🔴 Critical | Phase 4 update |
-| 5 | Focus management in SPA | Accessibility | 🔴 Critical | Phase 7 update |
-| 6 | Streaming + WCAG 2.2.2 pause | Accessibility | 🔴 Critical | Phase 6 update |
-| 7 | No load testing strategy | Testing | 🟡 Major | Phase 12 update |
-| 8 | Dependency scanning automation | Code Review | 🟡 Major | Phase 1 update |
-| 9 | Accent color could read as AI tell | Frontend Design | 🟢 Minor | Phase 14 update |
-| 10 | Backup encryption strategy | Code Review | 🟡 Major | Phase 12 update |
+| #   | Gap                                | Skill           | Severity    | Addressed In    |
+| --- | ---------------------------------- | --------------- | ----------- | --------------- |
+| 1   | No visual regression testing       | Testing         | 🟡 Major    | Phase 7 update  |
+| 2   | Component state documentation      | Design System   | 🟡 Major    | Phase 7 update  |
+| 3   | Z-index/breakpoint tokens          | Design System   | 🟢 Minor    | Phase 14 update |
+| 4   | Rate limiting delayed to Phase 12  | Code Review     | 🔴 Critical | Phase 4 update  |
+| 5   | Focus management in SPA            | Accessibility   | 🔴 Critical | Phase 7 update  |
+| 6   | Streaming + WCAG 2.2.2 pause       | Accessibility   | 🔴 Critical | Phase 6 update  |
+| 7   | No load testing strategy           | Testing         | 🟡 Major    | Phase 12 update |
+| 8   | Dependency scanning automation     | Code Review     | 🟡 Major    | Phase 1 update  |
+| 9   | Accent color could read as AI tell | Frontend Design | 🟢 Minor    | Phase 14 update |
+| 10  | Backup encryption strategy         | Code Review     | 🟡 Major    | Phase 12 update |
 
 ---
 
@@ -25,6 +25,7 @@
 **Problem:** Playwright is introduced in Phase 6 for E2E, but no visual regression (screenshot comparison) strategy exists. UI changes in Phases 7-14 could silently break visual design.
 
 **Fix — Phase 7 (Core UI):**
+
 - Add Playwright screenshot comparison tests
 - Capture baseline screenshots for: empty state, conversation with messages, streaming state, sidebar collapsed/expanded, mobile drawer
 - Run visual diff on every PR
@@ -39,12 +40,14 @@
 **Problem:** Components are described but states (hover, active, disabled, loading, error) are not systematically documented.
 
 **Fix — Phase 7 (Core UI):**
+
 - Create `docs/components/` directory
 - Document each component with: variants, states, accessibility notes
 - Required components: Button, Input, MessageBubble, Sidebar, Modal, Toast, Dropdown, Avatar
 - Each doc follows the design-system skill format
 
 **New files:**
+
 - `docs/components/button.md`
 - `docs/components/input.md`
 - `docs/components/message-bubble.md`
@@ -60,6 +63,7 @@
 **Problem:** Z-index scale and breakpoint tokens are not defined. Overlays, modals, and toasts need predictable stacking.
 
 **Fix — Phase 14 (Visual Polish):**
+
 - Define z-index scale in design tokens:
   ```css
   --z-base: 0;
@@ -86,6 +90,7 @@
 **Problem:** Rate limiting is planned for Phase 12 (Security Hardening), but authentication (Phase 4) needs rate limiting on login/register from day one. Delaying to Phase 12 leaves auth endpoints unprotected for 8 phases.
 
 **Fix — Phase 4 (Auth):**
+
 - Add basic rate limiting to auth endpoints in Phase 4:
   - Login: 5 attempts per 15 minutes per IP + per username
   - Register: 3 attempts per hour per IP
@@ -103,6 +108,7 @@
 **Problem:** Single-page application route changes, modal opens, and sidebar toggles need explicit focus management. Not mentioned in any phase.
 
 **Fix — Phase 7 (Core UI):**
+
 - Add focus management requirements:
   - Route changes: focus moves to main content heading
   - Modal open: focus trapped inside, returned to trigger on close
@@ -121,6 +127,7 @@
 **Problem:** Streaming text and the "Thinking" shimmer animation are auto-updating/moving content. WCAG 2.2.2 requires a pause mechanism for content that moves or auto-updates.
 
 **Fix — Phase 6 (Production Streaming):**
+
 - `prefers-reduced-motion: reduce` must fully stop:
   - Thinking shimmer animation → static text
   - Streaming cursor blink → hidden
@@ -137,6 +144,7 @@
 **Problem:** Single-process architecture has limits (SSE connections, concurrent generations). No load testing strategy to find breaking points.
 
 **Fix — Phase 12 (Security Hardening):**
+
 - Add load testing with k6 or Artillery:
   - SSE connection limits (target: 100 concurrent per user, 500 global)
   - Concurrent generation limits
@@ -154,6 +162,7 @@
 **Problem:** `npm audit` is manual. No automated dependency update PRs or vulnerability alerting.
 
 **Fix — Phase 1 (Foundation):**
+
 - Add Dependabot configuration (`.github/dependabot.yml`):
   - Weekly npm dependency updates
   - Grouped PRs for dev vs prod dependencies
@@ -170,6 +179,7 @@
 **Problem:** Default AI-generated designs cluster around near-black + acid green or vermilion accents. Mistral orange (`#FF6B35`) could read as the "vermilion accent" tell.
 
 **Fix — Phase 14 (Visual Polish):**
+
 - Evaluate accent color candidates against AI-design-tell patterns
 - Candidates to evaluate:
   - Muted teal (`#2DD4BF` desaturated)
@@ -186,6 +196,7 @@
 **Problem:** `providers.json` contains API keys. Backups documented as "treat as secret" but no encryption strategy.
 
 **Fix — Phase 12 (Security Hardening):**
+
 - Document backup encryption options:
   - `age` (recommended) — simple, modern encryption tool
   - `gpg` — traditional, widely available
@@ -204,11 +215,11 @@
 
 ## Updated Invariant Register
 
-| ID | Invariant | Phase | Source Gap |
-|----|-----------|-------|-----------|
-| INV-29 | Auth endpoints are rate-limited | 4 | Gap 4 |
-| INV-30 | Focus is managed on route/overlay changes | 7 | Gap 5 |
-| INV-31 | Reduced motion fully stops non-essential animation | 6 | Gap 6 |
+| ID     | Invariant                                          | Phase | Source Gap |
+| ------ | -------------------------------------------------- | ----- | ---------- |
+| INV-29 | Auth endpoints are rate-limited                    | 4     | Gap 4      |
+| INV-30 | Focus is managed on route/overlay changes          | 7     | Gap 5      |
+| INV-31 | Reduced motion fully stops non-essential animation | 6     | Gap 6      |
 
 **Total invariants:** 28 → 31
 
@@ -216,11 +227,11 @@
 
 ## Phase Updates Summary
 
-| Phase | Updates |
-|-------|---------|
-| 1 | Add Dependabot, CodeQL, npm audit in CI (Gap 8) |
-| 4 | Add auth rate limiting (Gap 4) |
-| 6 | Add reduced-motion full stop for streaming (Gap 6) |
-| 7 | Add visual regression, component docs, focus management (Gaps 1, 2, 5) |
-| 12 | Add load testing, backup encryption (Gaps 7, 10) |
-| 14 | Add z-index/breakpoint tokens, accent color evaluation (Gaps 3, 9) |
+| Phase | Updates                                                                |
+| ----- | ---------------------------------------------------------------------- |
+| 1     | Add Dependabot, CodeQL, npm audit in CI (Gap 8)                        |
+| 4     | Add auth rate limiting (Gap 4)                                         |
+| 6     | Add reduced-motion full stop for streaming (Gap 6)                     |
+| 7     | Add visual regression, component docs, focus management (Gaps 1, 2, 5) |
+| 12    | Add load testing, backup encryption (Gaps 7, 10)                       |
+| 14    | Add z-index/breakpoint tokens, accent color evaluation (Gaps 3, 9)     |

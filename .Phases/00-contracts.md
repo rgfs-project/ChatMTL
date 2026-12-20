@@ -112,12 +112,12 @@ WS        := " " | "\t"
 
 Attribute rules. Anything else (unknown key, duplicate key, key not allowed for the type, invalid value) → malformed.
 
-| Type | `id` | `status` | `provider` | `model` | `attachments` |
-|---|---|---|---|---|---|
-| `system` | required | — | — | — | — |
-| `user` | required | — | — | — | optional |
-| `reasoning` | required (= the assistant id it belongs to) | — | — | — | — |
-| `assistant` | required | required | optional | optional | — |
+| Type        | `id`                                        | `status` | `provider` | `model`  | `attachments` |
+| ----------- | ------------------------------------------- | -------- | ---------- | -------- | ------------- |
+| `system`    | required                                    | —        | —          | —        | —             |
+| `user`      | required                                    | —        | —          | —        | optional      |
+| `reasoning` | required (= the assistant id it belongs to) | —        | —          | —        | —             |
+| `assistant` | required                                    | required | optional   | optional | —             |
 
 - `id`: canonical lowercase UUID, unique within the file (a `reasoning` block shares its assistant's id).
 - `status`: `complete` | `cancelled` | `failed` | `timed_out` | `interrupted`.
@@ -166,34 +166,35 @@ The parser returns a typed result: `ok` | `malformed` (with a reason and line nu
   ```
 
   `details` is optional and never contains stack traces, paths, upstream bodies, or secrets.
+
 - **Error codes** (target set; each phase adds only the codes it uses):
 
-  | Code | HTTP | Introduced |
-  |---|---|---|
-  | `VALIDATION` | 400 | 1 |
-  | `NOT_FOUND` | 404 | 1 |
-  | `PAYLOAD_TOO_LARGE` | 413 | 1 |
-  | `INTERNAL` | 500 | 1 |
-  | `PROVIDER_UNAVAILABLE` | 502 | 2 |
-  | `PROVIDER_ERROR` | 502 | 2 |
-  | `PROVIDER_TIMEOUT` | 504 | 2 |
-  | `MODEL_NOT_FOUND` | 400 | 2 |
-  | `GENERATION_NOT_FOUND` | 404 | 2 |
-  | `CONVERSATION_MALFORMED` | 422 | 3 |
-  | `GENERATION_IN_PROGRESS` | 409 | 3 |
-  | `CONTEXT_TOO_LARGE` | 422 | 3 |
-  | `UNAUTHENTICATED` | 401 | 4 |
-  | `FORBIDDEN` | 403 | 4 |
-  | `CSRF_INVALID` | 403 | 4 |
-  | `CONFLICT` | 409 | 4 |
-  | `REGISTRATION_CLOSED` | 403 | 4 |
-  | `PROVIDER_NOT_FOUND` | 400 | 5 |
-  | `ENDPOINT_NOT_ALLOWED` | 400 | 5 |
-  | `LAST_ADMIN` | 409 | 9 |
-  | `UNSUPPORTED_MEDIA_TYPE` | 415 | 11 |
-  | `QUOTA_EXCEEDED` | 413 | 11 |
-  | `MODEL_CAPABILITY_UNSUPPORTED` | 422 | 11 |
-  | `RATE_LIMITED` | 429 | 12 |
+  | Code                           | HTTP | Introduced |
+  | ------------------------------ | ---- | ---------- |
+  | `VALIDATION`                   | 400  | 1          |
+  | `NOT_FOUND`                    | 404  | 1          |
+  | `PAYLOAD_TOO_LARGE`            | 413  | 1          |
+  | `INTERNAL`                     | 500  | 1          |
+  | `PROVIDER_UNAVAILABLE`         | 502  | 2          |
+  | `PROVIDER_ERROR`               | 502  | 2          |
+  | `PROVIDER_TIMEOUT`             | 504  | 2          |
+  | `MODEL_NOT_FOUND`              | 400  | 2          |
+  | `GENERATION_NOT_FOUND`         | 404  | 2          |
+  | `CONVERSATION_MALFORMED`       | 422  | 3          |
+  | `GENERATION_IN_PROGRESS`       | 409  | 3          |
+  | `CONTEXT_TOO_LARGE`            | 422  | 3          |
+  | `UNAUTHENTICATED`              | 401  | 4          |
+  | `FORBIDDEN`                    | 403  | 4          |
+  | `CSRF_INVALID`                 | 403  | 4          |
+  | `CONFLICT`                     | 409  | 4          |
+  | `REGISTRATION_CLOSED`          | 403  | 4          |
+  | `PROVIDER_NOT_FOUND`           | 400  | 5          |
+  | `ENDPOINT_NOT_ALLOWED`         | 400  | 5          |
+  | `LAST_ADMIN`                   | 409  | 9          |
+  | `UNSUPPORTED_MEDIA_TYPE`       | 415  | 11         |
+  | `QUOTA_EXCEEDED`               | 413  | 11         |
+  | `MODEL_CAPABILITY_UNSUPPORTED` | 422  | 11         |
+  | `RATE_LIMITED`                 | 429  | 12         |
 
 - **Cross-user access** to any resource returns `404 NOT_FOUND`, never `403`, so ownership is not revealed.
 - **CSRF** (Phase 4+): synchronizer token bound to the session, returned by `GET /api/auth/session`, required as `X-CSRF-Token` on every non-GET/HEAD/OPTIONS request. Login and registration (no session yet) require a same-origin `Origin` header or `Sec-Fetch-Site: same-origin`. SSE endpoints are GET and read-only.
@@ -219,36 +220,36 @@ The parser returns a typed result: `ok` | `malformed` (with a reason and line nu
 
 Each invariant must be enforced in code and covered by at least one test that fails when it is broken. `ARCHITECTURE.md` keeps a table mapping every invariant id → phase introduced → enforcement location → test file(s). Tests name the invariant id in their title (e.g. `it("INV-07: assistant message written exactly once", …)`).
 
-| ID | Invariant | Phase |
-|---|---|---|
-| INV-01 | Every API error uses the canonical error contract; unhandled errors become `INTERNAL` with no internals exposed | 1 |
-| INV-02 | Every request body is schema-validated and unknown fields are rejected | 1 |
-| INV-03 | Responses are explicit DTOs; no secrets, hashes, paths, or upstream bodies in any response | 1 |
-| INV-04 | Provider credentials and raw provider payloads never reach the browser | 2 |
-| INV-05 | A generation reaches exactly one terminal state | 2 |
-| INV-06 | Closing an SSE connection never cancels a generation | 2 |
-| INV-07 | The assistant message is written to canonical storage exactly once per generation | 3 |
-| INV-08 | The user message is durable before `202` is returned | 3 |
-| INV-09 | `formatVersion: 1` round-trips exactly (§3.6) | 3 |
-| INV-10 | Malformed conversations are never modified by the application and never break other conversations | 3 |
-| INV-11 | The index is derived: deleting it and restarting loses nothing | 3 |
-| INV-12 | No filesystem path contains request-controlled input; all paths stay inside `DATA_DIR` | 3 |
-| INV-13 | At most one non-terminal generation per conversation | 3 |
-| INV-14 | Identity comes only from server-side state (config in Phase 3, session thereafter) | 3 |
-| INV-15 | A user can never read, modify, delete, or observe another user's resources (404) | 4 |
-| INV-16 | Every state-changing route requires a valid CSRF token or same-origin check | 4 |
-| INV-17 | Reducing a user's privileges or disabling them revokes all their sessions | 4 |
-| INV-18 | Only server-validated `(providerId, modelId)` pairs are ever sent to a provider | 5 |
-| INV-19 | Every provider endpoint passes SSRF validation on every create/edit and at request time | 5 |
-| INV-20 | SSE replay never silently skips events; a too-old `Last-Event-ID` triggers a full resync | 6 |
-| INV-21 | After a restart, no generation remains non-terminal, and partial output is persisted once | 6 |
-| INV-22 | Rendered Markdown never executes script or raw HTML | 7 |
-| INV-23 | A stale response never overwrites newer client state | 8 |
-| INV-24 | Admin authorization is enforced server-side on every admin route | 9 |
-| INV-25 | Secrets are write-only: no API response ever contains a configured secret | 9 |
-| INV-26 | There is always at least one active admin | 9 |
-| INV-27 | Attachment bytes are never served as executable content; media type is sniffed, not trusted | 11 |
-| INV-28 | Attachment storage paths never derive from the uploaded filename | 11 |
+| ID     | Invariant                                                                                                       | Phase |
+| ------ | --------------------------------------------------------------------------------------------------------------- | ----- |
+| INV-01 | Every API error uses the canonical error contract; unhandled errors become `INTERNAL` with no internals exposed | 1     |
+| INV-02 | Every request body is schema-validated and unknown fields are rejected                                          | 1     |
+| INV-03 | Responses are explicit DTOs; no secrets, hashes, paths, or upstream bodies in any response                      | 1     |
+| INV-04 | Provider credentials and raw provider payloads never reach the browser                                          | 2     |
+| INV-05 | A generation reaches exactly one terminal state                                                                 | 2     |
+| INV-06 | Closing an SSE connection never cancels a generation                                                            | 2     |
+| INV-07 | The assistant message is written to canonical storage exactly once per generation                               | 3     |
+| INV-08 | The user message is durable before `202` is returned                                                            | 3     |
+| INV-09 | `formatVersion: 1` round-trips exactly (§3.6)                                                                   | 3     |
+| INV-10 | Malformed conversations are never modified by the application and never break other conversations               | 3     |
+| INV-11 | The index is derived: deleting it and restarting loses nothing                                                  | 3     |
+| INV-12 | No filesystem path contains request-controlled input; all paths stay inside `DATA_DIR`                          | 3     |
+| INV-13 | At most one non-terminal generation per conversation                                                            | 3     |
+| INV-14 | Identity comes only from server-side state (config in Phase 3, session thereafter)                              | 3     |
+| INV-15 | A user can never read, modify, delete, or observe another user's resources (404)                                | 4     |
+| INV-16 | Every state-changing route requires a valid CSRF token or same-origin check                                     | 4     |
+| INV-17 | Reducing a user's privileges or disabling them revokes all their sessions                                       | 4     |
+| INV-18 | Only server-validated `(providerId, modelId)` pairs are ever sent to a provider                                 | 5     |
+| INV-19 | Every provider endpoint passes SSRF validation on every create/edit and at request time                         | 5     |
+| INV-20 | SSE replay never silently skips events; a too-old `Last-Event-ID` triggers a full resync                        | 6     |
+| INV-21 | After a restart, no generation remains non-terminal, and partial output is persisted once                       | 6     |
+| INV-22 | Rendered Markdown never executes script or raw HTML                                                             | 7     |
+| INV-23 | A stale response never overwrites newer client state                                                            | 8     |
+| INV-24 | Admin authorization is enforced server-side on every admin route                                                | 9     |
+| INV-25 | Secrets are write-only: no API response ever contains a configured secret                                       | 9     |
+| INV-26 | There is always at least one active admin                                                                       | 9     |
+| INV-27 | Attachment bytes are never served as executable content; media type is sniffed, not trusted                     | 11    |
+| INV-28 | Attachment storage paths never derive from the uploaded filename                                                | 11    |
 
 ## 9. Engineering conventions
 
@@ -272,6 +273,7 @@ Each invariant must be enforced in code and covered by at least one test that fa
 
 ```markdown
 ## Phase N report
+
 - **Implemented:** …
 - **Quality gates:** each gate and its result
 - **Invariants added/covered:** INV-xx → test file

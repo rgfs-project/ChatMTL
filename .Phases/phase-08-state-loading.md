@@ -18,7 +18,9 @@ Review and harden the existing client state and loading architecture. Improve it
 - **Empty states**: no conversations, no models available, all providers unavailable.
 
 ## Required tests
+
 Tests must show behavior, not just that requests were made:
+
 - cold concurrent load (assert overlapping request timings with a controllable mock server);
 - hard reload;
 - slow network;
@@ -33,9 +35,11 @@ Tests must show behavior, not just that requests were made:
 Add Playwright coverage for rapid switching and slow-network cold load.
 
 ## Out of scope
+
 New product features. If a missing server capability blocks correct behavior, document it rather than adding it.
 
 ## Acceptance
+
 All gates pass. The phase report includes timing evidence of concurrent loading. `ARCHITECTURE.md` documents the client data layer and INV-23.
 
 Commit: `feat(phase-8): resilient client state, loading, and request lifecycle`

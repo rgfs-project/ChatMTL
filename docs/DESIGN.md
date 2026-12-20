@@ -19,17 +19,20 @@ ChatDS shares this philosophy. Our constraints (self-hosted, privacy-focused, lo
 ## 2. Flat Design Principles
 
 ### No Depth Cues
+
 - **Zero box-shadows** — nothing floats above anything else
 - **Zero gradients** — flat, solid colors only
 - **Zero borders** — no `1px solid` lines separating elements
 - **Zero 3D effects** — no inset, no emboss, no bevel
 
 Depth and hierarchy are communicated **exclusively** through:
+
 - Spacing (margins, padding)
 - Subtle background color differences
 - Typography (size, weight, color)
 
 ### Color Philosophy
+
 - **One accent color**, used sparingly — links, active states, primary actions
 - **Greys do the heavy lifting** — hierarchy through lightness, not lines
 - **Surfaces whisper, text speaks** — backgrounds are felt, not seen
@@ -37,13 +40,14 @@ Depth and hierarchy are communicated **exclusively** through:
 - Light theme: warm off-white, subtle grey lifts
 
 ### Reference Points
-| Reference | What We Take |
-|-----------|-------------|
-| **Mistral Le Chat** | Primary reference — ultra-flat, icon rail, message asymmetry |
-| **ChatGPT** | Radical simplicity, system fonts, function over form |
+
+| Reference           | What We Take                                                    |
+| ------------------- | --------------------------------------------------------------- |
+| **Mistral Le Chat** | Primary reference — ultra-flat, icon rail, message asymmetry    |
+| **ChatGPT**         | Radical simplicity, system fonts, function over form            |
 | **Arena (LMArena)** | Editorial serif headings, suggestion rows, approachable sidebar |
-| **Linear** | Calm productivity aesthetic, attention to detail |
-| **Uber** | Geometric confidence, pill buttons, spot illustrations |
+| **Linear**          | Calm productivity aesthetic, attention to detail                |
+| **Uber**            | Geometric confidence, pill buttons, spot illustrations          |
 
 ---
 
@@ -67,13 +71,14 @@ Depth and hierarchy are communicated **exclusively** through:
 - KaTeX fonts load on-demand only when math appears
 
 ### Type Scale
-| Use | Size | Weight |
-|-----|------|--------|
+
+| Use             | Size    | Weight         |
+| --------------- | ------- | -------------- |
 | Display heading | 32-48px | 600 (semibold) |
-| Heading | 20-24px | 600 |
-| Body | 15-16px | 400 (regular) |
-| Caption / meta | 12-13px | 400 |
-| Code | 14px | 400 (mono) |
+| Heading         | 20-24px | 600            |
+| Body            | 15-16px | 400 (regular)  |
+| Caption / meta  | 12-13px | 400            |
+| Code            | 14px    | 400 (mono)     |
 
 **Sans-serif only.** No serif display fonts. Technical, timeless, zero fatigue.
 
@@ -83,13 +88,15 @@ Depth and hierarchy are communicated **exclusively** through:
 
 ### Asymmetry Is Intentional
 
-**User messages** are *objects* (you placed them there):
+**User messages** are _objects_ (you placed them there):
+
 - Right-aligned
 - Soft rounded rectangle, barely lighter than background
 - No avatar — alignment and color say "this is you"
 - No border — background difference is sufficient
 
-**Assistant messages** are *words* (they just appear):
+**Assistant messages** are _words_ (they just appear):
+
 - Left-aligned
 - No bubble at all — text sits directly on background
 - No avatar — or very subtle one
@@ -97,17 +104,20 @@ Depth and hierarchy are communicated **exclusively** through:
 - The absence of a bubble IS the design
 
 ### Meta Information
+
 - "Worked for 5s", "Thought for 12s" — small (12-13px), muted grey
 - Positioned above the message it describes
 - No icon, no badge, no background — just text
 
 ### Message Actions
+
 - Appear on hover (desktop) or always visible (mobile)
 - Copy, regenerate, thumbs up/down, more
 - Subtle grey, brighten on hover
 - 32×32px minimum touch target
 
 ### No Virtualization
+
 > "Every message in your conversation stays in the DOM."
 > — ChatGPT architecture analysis
 
@@ -130,6 +140,7 @@ Depth and hierarchy are communicated **exclusively** through:
 - Bottom: user avatar (circle with initial)
 
 ### Composer
+
 - Floating at bottom, centered, max-width constrained
 - Rounded rectangle, same subtle surface lift as user messages
 - No border — background difference is sufficient
@@ -138,6 +149,7 @@ Depth and hierarchy are communicated **exclusively** through:
 - **The composer is the #1 priority** — every performance decision serves "can you type yet?"
 
 ### Transcript
+
 - Independently scrolling (never body scroll)
 - Generous vertical gap between messages (~24-32px)
 - Max-width constrained for readability (~65-75ch for prose)
@@ -149,14 +161,14 @@ Depth and hierarchy are communicated **exclusively** through:
 > "Don't reinvent the wheel with components."
 > — ChatGPT architecture analysis
 
-| Component | Library | Notes |
-|-----------|---------|-------|
-| Icons | Lucide | Consistent 2px stroke, 16/20/24px sizes |
-| Menus/Popovers | Radix UI | Accessible primitives |
-| Composer | ProseMirror or contenteditable | Rich text, not plain textarea |
-| Code blocks | CodeMirror 6 or highlight.js | Syntax highlighting + copy |
-| Math | KaTeX | With hidden MathML for accessibility |
-| Markdown | react-markdown + remark-gfm | Raw HTML disabled, sanitized |
+| Component      | Library                        | Notes                                   |
+| -------------- | ------------------------------ | --------------------------------------- |
+| Icons          | Lucide                         | Consistent 2px stroke, 16/20/24px sizes |
+| Menus/Popovers | Radix UI                       | Accessible primitives                   |
+| Composer       | ProseMirror or contenteditable | Rich text, not plain textarea           |
+| Code blocks    | CodeMirror 6 or highlight.js   | Syntax highlighting + copy              |
+| Math           | KaTeX                          | With hidden MathML for accessibility    |
+| Markdown       | react-markdown + remark-gfm    | Raw HTML disabled, sanitized            |
 
 **Principle**: Spend engineering on what makes ChatDS different (privacy, local-first, Markdown storage), not on rebuilding dropdowns.
 
@@ -165,16 +177,17 @@ Depth and hierarchy are communicated **exclusively** through:
 ## 7. Motion
 
 ### Minimal by Default
+
 > "There are barely any animations, dropdowns open instantly."
 > — ChatGPT architecture analysis
 
-| Element | Animation | Reduced Motion |
-|---------|----------|----------------|
-| Thinking text | Subtle shimmer, 1.4s | Static grey |
-| Message appear | Fade, 150-200ms | Instant |
-| Dropdown open | Instant or 100ms fade | Instant |
-| Button hover | Brightness shift, 100ms | Instant |
-| Sidebar toggle | Slide, 200ms | Instant |
+| Element        | Animation               | Reduced Motion |
+| -------------- | ----------------------- | -------------- |
+| Thinking text  | Subtle shimmer, 1.4s    | Static grey    |
+| Message appear | Fade, 150-200ms         | Instant        |
+| Dropdown open  | Instant or 100ms fade   | Instant        |
+| Button hover   | Brightness shift, 100ms | Instant        |
+| Sidebar toggle | Slide, 200ms            | Instant        |
 
 - All animations respect `prefers-reduced-motion`
 - No bounce, no elastic, no attention-seeking motion
@@ -191,11 +204,10 @@ Depth and hierarchy are communicated **exclusively** through:
 
 ```javascript
 // Runs before first paint, prevents theme flash
-(function() {
+(function () {
   var theme = localStorage.getItem('theme');
   if (theme === 'system' || !theme) {
-    theme = window.matchMedia('(prefers-color-scheme: dark)').matches
-      ? 'dark' : 'light';
+    theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   }
   document.documentElement.classList.add(theme);
   document.documentElement.style.colorScheme = theme;
@@ -203,6 +215,7 @@ Depth and hierarchy are communicated **exclusively** through:
 ```
 
 ### Semantic Tokens
+
 - CSS custom properties for all colors
 - Theme swapping = variable value changes, never component re-renders
 - `data-theme="dark"` or `data-theme="light"` on `<html>`
@@ -212,6 +225,7 @@ Depth and hierarchy are communicated **exclusively** through:
 ## 9. Accessibility
 
 ### Math Rendered Twice
+
 > KaTeX renders formulas twice: visual version + hidden MathML tree.
 > — ChatGPT architecture analysis
 
@@ -220,6 +234,7 @@ Depth and hierarchy are communicated **exclusively** through:
 - Accessibility is architectural, not a checkbox
 
 ### WCAG 2.2 AA Requirements
+
 - Color contrast ≥ 4.5:1 for text, ≥ 3:1 for UI components
 - All interactive elements keyboard accessible
 - Visible focus indicators
@@ -236,14 +251,14 @@ Depth and hierarchy are communicated **exclusively** through:
 
 Design decisions driven by performance:
 
-| Decision | Rationale |
-|----------|-----------|
-| System fonts | Zero font download time |
-| No virtualization | Simpler, find-in-page works |
-| CSS code splitting | Only load styles for visible features |
-| Theme before paint | No flash, no layout shift |
-| Minimal animations | Less JS, less CPU, faster feel |
-| Off-the-shelf components | Battle-tested, accessible, small |
+| Decision                 | Rationale                             |
+| ------------------------ | ------------------------------------- |
+| System fonts             | Zero font download time               |
+| No virtualization        | Simpler, find-in-page works           |
+| CSS code splitting       | Only load styles for visible features |
+| Theme before paint       | No flash, no layout shift             |
+| Minimal animations       | Less JS, less CPU, faster feel        |
+| Off-the-shelf components | Battle-tested, accessible, small      |
 
 ---
 
@@ -251,13 +266,13 @@ Design decisions driven by performance:
 
 These decisions are finalized. **AI company references (Le Chat, ChatGPT) win every time.**
 
-| # | Choice | Decision | Reference |
-|---|--------|----------|-----------|
-| 1 | Sidebar | **Icon rail**, expandable on demand | Le Chat |
-| 2 | Headings | **Sans-serif** throughout | ChatGPT, Le Chat |
-| 3 | Empty states | **Simple text** — "Where should we begin?" | ChatGPT, Le Chat |
-| 4 | Buttons | **Subtle ghost** — all whisper, send brightens when active | Le Chat, ChatGPT |
-| 5 | Background | **Pure flat** — no texture, no grid | Le Chat, ChatGPT |
+| #   | Choice       | Decision                                                   | Reference        |
+| --- | ------------ | ---------------------------------------------------------- | ---------------- |
+| 1   | Sidebar      | **Icon rail**, expandable on demand                        | Le Chat          |
+| 2   | Headings     | **Sans-serif** throughout                                  | ChatGPT, Le Chat |
+| 3   | Empty states | **Simple text** — "Where should we begin?"                 | ChatGPT, Le Chat |
+| 4   | Buttons      | **Subtle ghost** — all whisper, send brightens when active | Le Chat, ChatGPT |
+| 5   | Background   | **Pure flat** — no texture, no grid                        | Le Chat, ChatGPT |
 
 **The pattern**: Le Chat and ChatGPT are the North Star. Arena is interesting but softer — not for a daily-use tool. Uber's consumer aesthetic is explicitly out.
 

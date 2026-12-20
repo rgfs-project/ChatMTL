@@ -21,14 +21,17 @@ Refine presentation and accessibility now that function, architecture, security,
 - **Responsive polish** of the Phase 10 layouts and Phase 11 attachment UI.
 
 ## Boundary
+
 Do not change the persistence format, API contracts, generation state machine, authorization model, storage, provider architecture, or the client/server boundary. No new features. If visual work exposes a functional defect, report it rather than redesigning.
 
 Do not change behavioral tests to fit a visual change. A behavioral test failure is a defect to investigate. Selector-only updates are allowed when accessible roles/names are unchanged; list them in the report.
 
 ## Checks
+
 Full Phase 13 suite; automated accessibility scans (axe via Playwright) on every screen in both themes; keyboard-only walkthrough of login → chat → attachments → admin; screen-reader review of streaming (document the tool used); contrast checks; reduced-motion checks; layout-shift measurement (CLS) on cold load and during streaming; responsive checks at the Phase 10 sizes.
 
 ## Acceptance
+
 All gates pass. Unresolved accessibility findings are listed explicitly, with no blocking issue hidden behind polish.
 
 Commit: `style(phase-14): visual language, typography, accessibility, focus states`
