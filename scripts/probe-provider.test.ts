@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { format } from 'prettier';
+
 import type { ProviderSettings } from '../server/src/config';
 import {
   chatChunk,
@@ -64,11 +66,12 @@ describe('probe-provider truthfulness', () => {
     expect(result.reasoning.status).toBe('UNVERIFIED');
   });
 
-  it('derives finish status from actual observations, not absence guesses', async () => {
+  it('marks a stream that ends without a terminal chunk or [DONE] as partial/UNVERIFIED', async () => {
     mock = await startMockProvider({
       onStream: (_request, response) => {
         response.writeHead(200, { 'Content-Type': 'text/event-stream' });
-        // Chunks with content but no finish_reason and no [DONE].
+        // Chunks with content but no finish_reason and no [DONE]: EOF alone
+        // is not a clean completion.
         writeProviderData(response, chatChunk({ content: 'hi' }));
         response.end();
       },
@@ -76,9 +79,32 @@ describe('probe-provider truthfulness', () => {
     const result = await probeStream(settings(mock.baseUrl), 'mock-model');
 
     expect(result.facts.sawChunk).toBe(true);
-    expect(result.chunkShape.status).toBe('verified');
+    expect(result.facts.cleanFinish).toBe(false);
+    expect(result.chunkShape.status).toBe('UNVERIFIED');
+    expect(result.chunkShape.detail).toContain('partial stream');
     expect(result.finish.status).toBe('UNVERIFIED');
-    expect(result.finish.detail).toContain('no finish_reason');
+    expect(result.usage.status).toBe('UNVERIFIED');
+    expect(result.reasoning.status).toBe('UNVERIFIED');
+  });
+
+  it('marks a stream that stalls after chunks as partial/UNVERIFIED on timeout', async () => {
+    mock = await startMockProvider({
+      onStream: (_request, response) => {
+        response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        writeProviderData(response, chatChunk({ content: 'hi' }));
+        // Held open: the probe deadline fires mid-stream.
+      },
+    });
+    const result = await probeStream(settings(mock.baseUrl, 300), 'mock-model');
+
+    expect(result.facts.sawChunk).toBe(true);
+    expect(result.facts.timedOut).toBe(true);
+    expect(result.facts.cleanFinish).toBe(false);
+    expect(result.chunkShape.status).toBe('UNVERIFIED');
+    expect(result.finish.status).toBe('UNVERIFIED');
+    expect(result.usage.status).toBe('UNVERIFIED');
+    expect(result.usage.detail).toContain('partial stream');
+    expect(result.reasoning.status).toBe('UNVERIFIED');
   });
 
   it('exercises every discovered model and reports sanitized per-model observations', async () => {
@@ -174,7 +200,7 @@ describe('probe-provider truthfulness', () => {
     expect(rows.length).toBe(2 + Object.keys(observations).length);
   });
 
-  it('sanitizeNoteField strips control characters, bounds length, and escapes Markdown', () => {
+  it('sanitizeNoteField strips control characters, bounds length, and escapes Markdown/HTML', () => {
     const sanitized = sanitizeNoteField('a\nb\rc\td|*_[`]', 120);
     expect(sanitized).not.toContain('\n');
     expect(sanitized).not.toContain('\r');
@@ -182,6 +208,156 @@ describe('probe-provider truthfulness', () => {
     expect(sanitized).toContain('\\|');
     expect(sanitized).toContain('\\*');
     expect(sanitizeNoteField('x'.repeat(500), 10).length).toBeLessThanOrEqual(12);
+
+    const html = sanitizeNoteField('<script>alert(1)</script>&<img src=x>');
+    expect(html).not.toContain('<script');
+    expect(html).not.toContain('<img');
+    expect(html).toContain('&lt;script&gt;');
+    expect(html).toContain('&amp;');
+  });
+
+  it('escapes HTML/Markdown injection out of the final formatted document', async () => {
+    mock = await startMockProvider({
+      onStream: (_request, response) => {
+        response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        writeProviderData(
+          response,
+          chatChunk(
+            { content: 'hi' },
+            '<script>alert(1)</script>&<img src=x onerror=alert(1)>|**bold**',
+          ),
+        );
+        writeProviderData(response, '[DONE]');
+        response.end();
+      },
+    });
+    const observations = await liveObservations(settings(mock.baseUrl));
+    // The final document is the prettier-formatted output main() writes.
+    const document = await format(renderNotes(observations, true), {
+      parser: 'markdown',
+      printWidth: 100,
+      endOfLine: 'lf',
+    });
+    expect(document).not.toContain('<script');
+    expect(document).not.toContain('<img');
+    expect(document).not.toContain('| **bold**');
+    expect(document).toContain('&lt;script&gt;');
+    expect(document).toContain('&amp;');
+  });
+
+  it('caps distinct finish reasons with truncation reporting', async () => {
+    mock = await startMockProvider({
+      onStream: (_request, response) => {
+        response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        for (let index = 0; index < 25; index += 1) {
+          writeProviderData(response, chatChunk({ content: 'x' }, `reason-${index}`));
+        }
+        writeProviderData(response, '[DONE]');
+        response.end();
+      },
+    });
+    const result = await probeStream(settings(mock.baseUrl), 'mock-model');
+
+    expect(result.facts.finishesTruncated).toBe(true);
+    expect(result.facts.finishes.length).toBeLessThanOrEqual(20);
+    expect(result.finish.status).toBe('verified');
+    expect(result.finish.detail).toContain('[truncated]');
+  });
+
+  it('aggregates differing second-model evidence into the principal rows', async () => {
+    mock = await startMockProvider({
+      models: ['alpha', 'beta'],
+      onStream: (request, response) => {
+        const body = request.body as { model?: string };
+        response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        if (body.model === 'beta') {
+          // Different finish reason, usage metadata, and no reasoning.
+          writeProviderData(response, chatChunk({ content: 'b' }, 'length'));
+          writeProviderData(response, { choices: [], usage: { total_tokens: 2 } });
+        } else {
+          writeProviderData(
+            response,
+            chatChunk({ content: 'a', reasoning_content: 'think' }, 'stop'),
+          );
+        }
+        writeProviderData(response, '[DONE]');
+        response.end();
+      },
+    });
+    const observations = await liveObservations(settings(mock.baseUrl));
+
+    const finish = observations['Streaming finish reasons'];
+    expect(finish?.status).toBe('verified');
+    expect(finish?.detail).toContain('alpha');
+    expect(finish?.detail).toContain('beta');
+    expect(finish?.detail).toContain('stop');
+    expect(finish?.detail).toContain('length');
+
+    const usage = observations['Final usage/timings chunk'];
+    expect(usage?.status).toBe('verified');
+    expect(usage?.detail).toContain('alpha');
+    expect(usage?.detail).toContain('beta');
+
+    // Reasoning differed per model: alpha observed it, beta did not, so the
+    // aggregate claim stays UNVERIFIED with per-model evidence preserved.
+    const reasoning = observations['reasoning_content behavior'];
+    expect(reasoning?.status).toBe('UNVERIFIED');
+    expect(reasoning?.detail).toContain('alpha');
+    expect(reasoning?.detail).toContain('beta');
+
+    const chunkShape = observations['Streaming chunk shape and finish reasons'];
+    expect(chunkShape?.status).toBe('verified');
+    expect(chunkShape?.detail).toContain('alpha');
+    expect(chunkShape?.detail).toContain('beta');
+  });
+
+  it('does not count a partial second model as exercised and keeps rows UNVERIFIED', async () => {
+    mock = await startMockProvider({
+      models: ['alpha', 'beta'],
+      onStream: (request, response) => {
+        const body = request.body as { model?: string };
+        response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        if (body.model === 'beta') {
+          writeProviderData(response, chatChunk({ content: 'b' }));
+          // Held open: beta's stream never completes cleanly.
+          return;
+        }
+        writeProviderData(response, chatChunk({ content: 'a' }, 'stop'));
+        writeProviderData(response, '[DONE]');
+        response.end();
+      },
+    });
+    const observations = await liveObservations(settings(mock.baseUrl, 300));
+
+    const multi = observations['Multi-model/router behavior'];
+    expect(multi?.status).toBe('UNVERIFIED');
+    expect(multi?.detail).toContain('clean observable stream');
+    expect(observations['Streaming finish reasons']?.status).toBe('UNVERIFIED');
+    expect(observations['Final usage/timings chunk']?.status).toBe('UNVERIFIED');
+  });
+
+  it('keeps the deadline active through a stalled body and marks the probe UNVERIFIED', async () => {
+    mock = await startMockProvider({
+      onModels: (_request, response) => {
+        response.writeHead(200, { 'Content-Type': 'application/json' });
+        // Headers plus a partial body, then the response is held open.
+        response.write('{"data":[{"id":"mock-model"}]');
+      },
+    });
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const observations = await Promise.race([
+        liveObservations(settings(mock.baseUrl, 300)),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('probe hung on a stalled body')), 10_000);
+        }),
+      ]);
+      const models = observations['GET /v1/models response shape and model id format'];
+      expect(models?.status).toBe('UNVERIFIED');
+      expect(models?.detail).toContain('deadline expired');
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
   });
 
   it('marks the model list UNVERIFIED when the /v1/models body exceeds the read bound', async () => {

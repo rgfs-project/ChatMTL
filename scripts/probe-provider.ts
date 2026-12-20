@@ -21,11 +21,17 @@ export type Observations = Record<string, Observation>;
 export interface StreamFacts {
   sawChunk: boolean;
   finishes: string[];
+  finishesTruncated: boolean;
   sawUsage: boolean;
   sawTimings: boolean;
   sawFinalUsage: boolean;
   sawFinalTimings: boolean;
   sawReasoning: boolean;
+  sawDone: boolean;
+  /** True only when the stream reached a terminal chunk/[DONE] without timeout or truncation. */
+  cleanFinish: boolean;
+  /** Sanitized shape of the first observed chunk, for per-model aggregation. */
+  firstShapeDetail: string;
   timedOut: boolean;
   truncated: boolean;
 }
@@ -46,13 +52,25 @@ const MAX_PROBE_JSON_BYTES = 262_144;
 const MAX_PROBE_EVENT_BYTES = 1_000_000;
 /** How many sanitized chunk shapes are retained for the notes. */
 const MAX_PROBE_RETAINED_SHAPES = 5;
+/** Cap on distinct finish reasons retained per stream. */
+const MAX_PROBE_FINISH_REASONS = 20;
+/** Cap on models listed individually in aggregated notes. */
+const MAX_PROBE_MODELS_REPORTED = 10;
+/** Universal cap on any single note detail, with truncation reporting. */
+const MAX_NOTE_DETAIL_CHARS = 2_000;
+
+function boundDetail(detail: string): string {
+  return detail.length > MAX_NOTE_DETAIL_CHARS
+    ? `${detail.slice(0, MAX_NOTE_DETAIL_CHARS)}…[truncated]`
+    : detail;
+}
 
 function unverified(detail: string): Observation {
-  return { status: 'UNVERIFIED', detail };
+  return { status: 'UNVERIFIED', detail: boundDetail(detail) };
 }
 
 function verified(detail: string): Observation {
-  return { status: 'verified', detail };
+  return { status: 'verified', detail: boundDetail(detail) };
 }
 
 function emptyObservations(reason: string): Observations {
@@ -77,8 +95,10 @@ function emptyObservations(reason: string): Observations {
 /**
  * Sanitizes any upstream-derived string before it reaches the Markdown notes:
  * control characters (including newlines) become spaces, length is bounded,
- * and Markdown/table metacharacters are escaped so a malicious upstream value
- * (for example a finish_reason) cannot inject rows, links, or formatting.
+ * HTML metacharacters are entity-escaped (Markdown allows raw HTML), and
+ * Markdown/table metacharacters are escaped so a malicious upstream value
+ * (for example a finish_reason) cannot inject rows, links, formatting, or
+ * raw HTML. `&` is escaped first so the entities themselves stay intact.
  */
 export function sanitizeNoteField(value: unknown, maxLength = 120): string {
   const raw = typeof value === 'string' ? value : (JSON.stringify(value) ?? String(value));
@@ -93,6 +113,9 @@ export function sanitizeNoteField(value: unknown, maxLength = 120): string {
   const truncated = characters.length > maxLength ? '…' : '';
   return (
     cleaned
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
       .replaceAll('\\', '\\\\')
       .replaceAll('|', '\\|')
       .replaceAll('*', '\\*')
@@ -186,18 +209,37 @@ async function readBoundedPayload(
   }
 }
 
+interface ProbeRequest {
+  response?: Response;
+  failure?: string;
+  /**
+   * Must be called once the response body has been consumed or abandoned.
+   * The abort deadline stays active through body consumption (not just
+   * headers), so a stalled body cannot hang the probe indefinitely.
+   */
+  release: () => void;
+  timedOut: () => boolean;
+}
+
 async function request(
   settings: ProviderSettings,
   path: string,
   init: RequestInit = {},
   includeAuth = true,
-): Promise<{ response?: Response; failure?: string }> {
+): Promise<ProbeRequest> {
   const controller = new AbortController();
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
     controller.abort();
   }, settings.timeoutMs);
+  let released = false;
+  const release = () => {
+    if (!released) {
+      released = true;
+      clearTimeout(timer);
+    }
+  };
   try {
     const headers = new Headers(init.headers);
     headers.set('Accept', 'application/json');
@@ -209,12 +251,29 @@ async function request(
       headers,
       signal: controller.signal,
     });
-    return { response };
+    return { response, release, timedOut: () => timedOut };
   } catch {
-    return { failure: timedOut ? 'timeout' : 'unavailable' };
-  } finally {
-    clearTimeout(timer);
+    release();
+    return { failure: timedOut ? 'timeout' : 'unavailable', release, timedOut: () => timedOut };
   }
+}
+
+/** Reads the body within the request deadline, then releases the deadline. */
+async function readBodyWithinDeadline(
+  result: ProbeRequest,
+  response: Response,
+): Promise<PayloadRead> {
+  try {
+    return await readBoundedPayload(response);
+  } finally {
+    result.release();
+  }
+}
+
+/** Detail suffix explaining why a body read failed, truthfully. */
+function bodyReadFailure(result: ProbeRequest): string {
+  if (result.timedOut()) return 'the request deadline expired while reading the body';
+  return 'the body exceeded the probe read bound or was not valid JSON';
 }
 
 interface ModelSummary {
@@ -245,26 +304,20 @@ async function probeModels(settings: ProviderSettings, includeAuth: boolean) {
   if (result.response === undefined) {
     return { observation: unverified(`request ${result.failure ?? 'failed'}`), models: null };
   }
-  const payload = await readBoundedPayload(result.response);
+  const payload = await readBodyWithinDeadline(result, result.response);
   const models = payload.ok ? modelSummaries(payload.value) : null;
   const shape = payload.ok ? safeShape(payload.value) : undefined;
-  if (!result.response.ok) {
-    return {
-      observation: verified(
-        `HTTP ${result.response.status}; sanitized response shape ${payload.ok ? cleanDetail(shape) : 'not read within bounds'}; usable model list not established`,
-      ),
-      models: null,
-    };
-  }
   if (!payload.ok) {
+    // Verified requires a successfully read payload; the HTTP status alone
+    // is preserved in the detail but the shape/list stays UNVERIFIED.
     return {
       observation: unverified(
-        `HTTP ${result.response.status} but the body exceeded the probe read bound or was not valid JSON; model list UNVERIFIED`,
+        `HTTP ${result.response.status} observed but ${bodyReadFailure(result)}; model list UNVERIFIED`,
       ),
       models: null,
     };
   }
-  if (models === null) {
+  if (!result.response.ok || models === null) {
     return {
       observation: verified(
         `HTTP ${result.response.status}; sanitized response shape ${cleanDetail(shape)}; usable model list not established`,
@@ -283,16 +336,18 @@ async function probeModels(settings: ProviderSettings, includeAuth: boolean) {
 async function probeProps(settings: ProviderSettings): Promise<Observation> {
   const result = await request(settings, '/props');
   if (result.response === undefined) return unverified(`request ${result.failure ?? 'failed'}`);
-  const payload = await readBoundedPayload(result.response);
+  const payload = await readBodyWithinDeadline(result, result.response);
+  if (!payload.ok) {
+    return unverified(
+      `HTTP ${result.response.status} observed but ${bodyReadFailure(result)}; context discovery UNVERIFIED`,
+    );
+  }
   const nCtx =
-    payload.ok &&
-    typeof payload.value === 'object' &&
-    payload.value !== null &&
-    'n_ctx' in payload.value
+    typeof payload.value === 'object' && payload.value !== null && 'n_ctx' in payload.value
       ? (payload.value as { n_ctx?: unknown }).n_ctx
       : undefined;
   return verified(
-    `HTTP ${result.response.status}; n_ctx ${typeof nCtx === 'number' ? `number (${nCtx})` : 'not discovered'}; sanitized shape ${payload.ok ? cleanDetail(safeShape(payload.value)) : 'not read within bounds'}`,
+    `HTTP ${result.response.status}; n_ctx ${typeof nCtx === 'number' ? `number (${nCtx})` : 'not discovered'}; sanitized shape ${cleanDetail(safeShape(payload.value))}`,
   );
 }
 
@@ -303,9 +358,14 @@ async function probeTokenize(settings: ProviderSettings, path: string): Promise<
     body: JSON.stringify({ content: 'probe' }),
   });
   if (result.response === undefined) return unverified(`request ${result.failure ?? 'failed'}`);
-  const payload = await readBoundedPayload(result.response);
+  const payload = await readBodyWithinDeadline(result, result.response);
+  if (!payload.ok) {
+    return unverified(
+      `HTTP ${result.response.status} observed but ${bodyReadFailure(result)}; endpoint shape UNVERIFIED`,
+    );
+  }
   return verified(
-    `HTTP ${result.response.status}; content-type ${sanitizeNoteField(result.response.headers.get('content-type') ?? 'unknown', 80)}; sanitized shape ${payload.ok ? cleanDetail(safeShape(payload.value)) : 'not read within bounds'}`,
+    `HTTP ${result.response.status}; content-type ${sanitizeNoteField(result.response.headers.get('content-type') ?? 'unknown', 80)}; sanitized shape ${cleanDetail(safeShape(payload.value))}`,
   );
 }
 
@@ -313,11 +373,15 @@ function emptyFacts(): StreamFacts {
   return {
     sawChunk: false,
     finishes: [],
+    finishesTruncated: false,
     sawUsage: false,
     sawTimings: false,
     sawFinalUsage: false,
     sawFinalTimings: false,
     sawReasoning: false,
+    sawDone: false,
+    cleanFinish: false,
+    firstShapeDetail: '',
     timedOut: false,
     truncated: false,
   };
@@ -357,26 +421,54 @@ export async function probeStream(
 
   const derive = () => {
     facts.finishes = [...finishes];
+    // Clean completion means a terminal chunk or [DONE] was observed and the
+    // read did not end early via timeout or the buffer bound. Verified stream
+    // behavior claims require it; partial observations stay UNVERIFIED with
+    // their observed evidence preserved in the detail.
+    facts.cleanFinish = (facts.sawDone || finishes.size > 0) && !facts.timedOut && !facts.truncated;
+    if (shapes.length > 0) {
+      facts.firstShapeDetail = cleanDetail(shapes[0]);
+    }
     if (!facts.sawChunk) {
       if (facts.timedOut) {
         result.chunkShape = unverified('stream timed out before any valid chunk was observed');
       }
       return;
     }
+    if (!facts.cleanFinish) {
+      const reason = facts.timedOut
+        ? 'timed out'
+        : facts.truncated
+          ? 'hit the probe buffer bound'
+          : 'ended without a terminal chunk or [DONE]';
+      const seenFinishes =
+        finishes.size > 0
+          ? `; finish reason(s) seen before termination: ${[...finishes].map((finish) => sanitizeNoteField(finish, 64)).join(', ')}`
+          : '';
+      result.chunkShape = unverified(
+        `partial stream (${reason}); observed chunk shape(s) ${cleanDetail(shapes.slice(0, 3))}; full chunk behavior UNVERIFIED`,
+      );
+      result.finish = unverified(
+        `partial stream (${reason})${seenFinishes}; complete finish behavior UNVERIFIED`,
+      );
+      result.usage = unverified(`partial stream (${reason}); usage/timings behavior UNVERIFIED`);
+      result.reasoning = unverified(
+        `partial stream (${reason}); reasoning_content behavior UNVERIFIED`,
+      );
+      return;
+    }
     result.chunkShape = verified(`sanitized chunk shape(s) ${cleanDetail(shapes.slice(0, 3))}`);
     result.finish =
       finishes.size > 0
         ? verified(
-            `observed finish reason(s): ${[...finishes].map((finish) => sanitizeNoteField(finish, 64)).join(', ')}`,
+            `observed finish reason(s): ${[...finishes].map((finish) => sanitizeNoteField(finish, 64)).join(', ')}${facts.finishesTruncated ? ' …[truncated]' : ''}`,
           )
         : unverified(
             'chunks were observed but no finish_reason string appeared; finish behavior UNVERIFIED',
           );
     result.usage = verified(
       `usage field ${facts.sawUsage ? 'observed' : 'not observed'}; timings field ${facts.sawTimings ? 'observed' : 'not observed'}; ` +
-        `final metadata chunk usage ${facts.sawFinalUsage ? 'observed' : 'not observed'}, timings ${facts.sawFinalTimings ? 'observed' : 'not observed'}` +
-        (facts.truncated ? '; stream stopped early at the probe buffer bound' : '') +
-        (facts.timedOut ? '; stream timed out before finishing' : ''),
+        `final metadata chunk usage ${facts.sawFinalUsage ? 'observed' : 'not observed'}, timings ${facts.sawFinalTimings ? 'observed' : 'not observed'}`,
     );
     result.reasoning = facts.sawReasoning
       ? verified(
@@ -401,9 +493,13 @@ export async function probeStream(
     });
     if (!response.ok) {
       const payload = await readBoundedPayload(response);
-      result.chunkShape = verified(
-        `HTTP ${response.status}; sanitized error shape ${payload.ok ? cleanDetail(safeShape(payload.value)) : 'not read within bounds'}; upstream body omitted`,
-      );
+      result.chunkShape = payload.ok
+        ? verified(
+            `HTTP ${response.status}; sanitized error shape ${cleanDetail(safeShape(payload.value))}; upstream body omitted`,
+          )
+        : unverified(
+            `HTTP ${response.status} observed but the error body could not be read within bounds; shape UNVERIFIED; upstream body omitted`,
+          );
       return result;
     }
     if (response.body === null) return result;
@@ -418,6 +514,7 @@ export async function probeStream(
     const consume = (data: string) => {
       if (data === '[DONE]') {
         done = true;
+        facts.sawDone = true;
         return;
       }
       let payload: unknown;
@@ -442,7 +539,14 @@ export async function probeStream(
           if (typeof choice !== 'object' || choice === null) continue;
           const choiceRecord = choice as Record<string, unknown>;
           if (typeof choiceRecord.finish_reason === 'string') {
-            finishes.add(choiceRecord.finish_reason);
+            if (
+              finishes.size < MAX_PROBE_FINISH_REASONS ||
+              finishes.has(choiceRecord.finish_reason)
+            ) {
+              finishes.add(choiceRecord.finish_reason);
+            } else {
+              facts.finishesTruncated = true;
+            }
           }
           const delta = choiceRecord.delta;
           if (typeof delta === 'object' && delta !== null && 'reasoning_content' in delta) {
@@ -530,9 +634,14 @@ async function probeError(
     }),
   });
   if (result.response === undefined) return unverified(`request ${result.failure ?? 'failed'}`);
-  const payload = await readBoundedPayload(result.response);
+  const payload = await readBodyWithinDeadline(result, result.response);
+  if (!payload.ok) {
+    return unverified(
+      `HTTP ${result.response.status} observed but ${bodyReadFailure(result)}; error shape UNVERIFIED; upstream body omitted`,
+    );
+  }
   return verified(
-    `HTTP ${result.response.status}; sanitized response shape ${payload.ok ? cleanDetail(safeShape(payload.value)) : 'not read within bounds'}; upstream body omitted`,
+    `HTTP ${result.response.status}; sanitized response shape ${cleanDetail(safeShape(payload.value))}; upstream body omitted`,
   );
 }
 
@@ -544,6 +653,111 @@ function noModelStreamResult(reason: string): StreamProbeResult {
     reasoning: unverified(reason),
     facts: emptyFacts(),
   };
+}
+
+/**
+ * Aggregates per-model stream probes into the principal register rows without
+ * collapsing to the first model: every model's evidence is preserved, and a
+ * row is verified only when every model's stream completed cleanly.
+ */
+function aggregateStreamProbes(
+  streamProbes: Array<{ model: ModelSummary; probe: StreamProbeResult }>,
+): Pick<StreamProbeResult, 'chunkShape' | 'finish' | 'usage' | 'reasoning'> {
+  if (streamProbes.length === 0) {
+    const empty = noModelStreamResult('no discovered model available');
+    return {
+      chunkShape: empty.chunkShape,
+      finish: empty.finish,
+      usage: empty.usage,
+      reasoning: empty.reasoning,
+    };
+  }
+  if (streamProbes.length === 1) {
+    const only = streamProbes[0]!.probe;
+    return {
+      chunkShape: only.chunkShape,
+      finish: only.finish,
+      usage: only.usage,
+      reasoning: only.reasoning,
+    };
+  }
+  const reported = streamProbes.slice(0, MAX_PROBE_MODELS_REPORTED);
+  const truncation =
+    streamProbes.length > MAX_PROBE_MODELS_REPORTED
+      ? `; ${streamProbes.length - MAX_PROBE_MODELS_REPORTED} further model(s) not listed`
+      : '';
+  const label = (entry: { model: ModelSummary }) => sanitizeNoteField(entry.model.id, 64);
+  const allClean = streamProbes.every(
+    (entry) => entry.probe.facts.sawChunk && entry.probe.facts.cleanFinish,
+  );
+  const cleanCount = streamProbes.filter(
+    (entry) => entry.probe.facts.sawChunk && entry.probe.facts.cleanFinish,
+  ).length;
+
+  const chunkShape = allClean
+    ? verified(
+        `per-model sanitized chunk shape(s): ${reported
+          .map((entry) => `${label(entry)}: ${entry.probe.facts.firstShapeDetail}`)
+          .join('; ')}${truncation}`,
+      )
+    : unverified(
+        `only ${cleanCount} of ${streamProbes.length} model streams completed cleanly; per-model chunk shapes partially observed (${reported
+          .map(
+            (entry) =>
+              `${label(entry)}: ${entry.probe.facts.firstShapeDetail || 'no chunk observed'}`,
+          )
+          .join('; ')}${truncation}); UNVERIFIED`,
+      );
+
+  const finish = allClean
+    ? verified(
+        `per-model finish reason(s): ${reported
+          .map((entry) => {
+            const finishes =
+              entry.probe.facts.finishes.length > 0
+                ? entry.probe.facts.finishes
+                    .map((finish) => sanitizeNoteField(finish, 32))
+                    .join('/')
+                : 'none observed';
+            return `${label(entry)}: ${finishes}`;
+          })
+          .join('; ')}${truncation}`,
+      )
+    : unverified(
+        `only ${cleanCount} of ${streamProbes.length} model streams completed cleanly; per-model finish behavior UNVERIFIED`,
+      );
+
+  const usage = allClean
+    ? verified(
+        `per-model usage/timings: ${reported
+          .map(
+            (entry) =>
+              `${label(entry)}: usage ${entry.probe.facts.sawUsage ? 'observed' : 'not observed'}, timings ${entry.probe.facts.sawTimings ? 'observed' : 'not observed'}, final metadata usage ${entry.probe.facts.sawFinalUsage ? 'observed' : 'not observed'}, timings ${entry.probe.facts.sawFinalTimings ? 'observed' : 'not observed'}`,
+          )
+          .join('; ')}${truncation}`,
+      )
+    : unverified(
+        `only ${cleanCount} of ${streamProbes.length} model streams completed cleanly; per-model usage/timings behavior UNVERIFIED`,
+      );
+
+  const reasoningObserved = streamProbes.filter((entry) => entry.probe.facts.sawReasoning).length;
+  const reasoning =
+    allClean && reasoningObserved === streamProbes.length
+      ? verified(
+          `reasoning_content observed in deltas for all ${streamProbes.length} models; exact model/--reasoning-format dependence remains UNVERIFIED`,
+        )
+      : unverified(
+          allClean
+            ? `reasoning_content observed for ${reasoningObserved} of ${streamProbes.length} models (${reported
+                .map(
+                  (entry) =>
+                    `${label(entry)}: ${entry.probe.facts.sawReasoning ? 'observed' : 'not observed'}`,
+                )
+                .join('; ')}${truncation}); model and --reasoning-format dependence UNVERIFIED`
+            : `only ${cleanCount} of ${streamProbes.length} model streams completed cleanly; reasoning_content behavior UNVERIFIED`,
+        );
+
+  return { chunkShape, finish, usage, reasoning };
 }
 
 export async function liveObservations(settings: ProviderSettings): Promise<Observations> {
@@ -564,10 +778,7 @@ export async function liveObservations(settings: ProviderSettings): Promise<Obse
   for (const model of modelList) {
     streamProbes.push({ model, probe: await probeStream(settings, model.id) });
   }
-  const stream =
-    streamProbes.length === 0
-      ? noModelStreamResult('no discovered model available')
-      : streamProbes[0]!.probe;
+  const stream = aggregateStreamProbes(streamProbes);
 
   const unknown = await probeError(settings, UNKNOWN_MODEL, 'probe');
   const oversized =
@@ -582,13 +793,18 @@ export async function liveObservations(settings: ProviderSettings): Promise<Obse
     if (models.length === 1) {
       return unverified('only one model discovered; router mode not established by this probe');
     }
-    const exercised = streamProbes.filter((entry) => entry.probe.facts.sawChunk);
+    // A model counts as exercised only when its stream completed cleanly;
+    // partial streams (timeout/truncation/no terminal) do not count.
+    const exercised = streamProbes.filter(
+      (entry) => entry.probe.facts.sawChunk && entry.probe.facts.cleanFinish,
+    );
     if (exercised.length !== streamProbes.length) {
       return unverified(
-        `only ${exercised.length} of ${models.length} discovered models produced observable chunks; per-model router behavior partially UNVERIFIED`,
+        `only ${exercised.length} of ${models.length} discovered models completed a clean observable stream; per-model router behavior partially UNVERIFIED`,
       );
     }
     const perModel = streamProbes
+      .slice(0, MAX_PROBE_MODELS_REPORTED)
       .map((entry) => {
         const finishes =
           entry.probe.facts.finishes.length > 0
@@ -636,12 +852,13 @@ export async function liveObservations(settings: ProviderSettings): Promise<Obse
 
 export function renderNotes(observations: Observations, live: boolean): string {
   // Observation details are already sanitized by sanitizeNoteField/cleanDetail
-  // (pipes and Markdown metacharacters escaped, control characters removed),
-  // so they are interpolated verbatim; re-escaping would double-escape.
+  // (control characters removed, length bounded, HTML entities and
+  // Markdown/table metacharacters escaped) and capped by boundDetail, so they
+  // are interpolated verbatim; re-escaping would double-escape.
   const rows = Object.entries(observations)
     .map(([item, observation]) => `| ${item} | **${observation.status}** | ${observation.detail} |`)
     .join('\n');
-  return `# llama.cpp provider notes\n\n> Live probe: ${live ? 'run against the configured LLAMA_BASE_URL; raw payloads and credentials are intentionally omitted.' : '**NOT RUN — LLAMA_BASE_URL is not set.** Every live item is UNVERIFIED; no behavior is guessed.'}\n> The deterministic HTTP fixture used by tests is a test double, not live-provider evidence.\n\n## Live observation register\n\n| Item | Status | Observation |\n| --- | --- | --- |\n${rows}\n\n## Deterministic mock fixture (verified test double only)\n\n- **verified:** \`GET /v1/models\` returns \`data[]\` with string ids and a numeric \`context_length\` fixture value.\n- **verified:** streaming fixtures use OpenAI-compatible \`choices[0].delta.content\`, separate \`delta.reasoning_content\`, \`finish_reason\`, final usage/timings metadata, and \`data: [DONE]\`.\n- **verified:** the fixture can return deterministic malformed chunks, HTTP failures, stalled streams, and cancellation gates for tests.\n- **UNVERIFIED:** these fixture choices do not establish what any live llama.cpp version or router does.\n\n## Limitations\n\n- Context budgeting and tokenization remain UNVERIFIED until a live probe establishes the endpoint and response shape; Phase 3 must not assume a tokenize endpoint or per-model context length.\n- Reasoning output depends on the model and llama.cpp \`--reasoning-format\` configuration; absence in one probe is not proof of universal absence.\n- The oversized-prompt probe is bounded and may not exceed a large live context; a successful response is not evidence that oversized prompts are accepted generally.\n- All upstream reads are byte-bounded and every upstream-derived note field is sanitized (control characters removed, length bounded, Markdown/table metacharacters escaped); a body that exceeds the bound is recorded as UNVERIFIED rather than read without limit.\n- No credentials, raw upstream bodies, message contents, stack traces, or filesystem paths are written to this file.\n`;
+  return `# llama.cpp provider notes\n\n> Live probe: ${live ? 'run against the configured LLAMA_BASE_URL; raw payloads and credentials are intentionally omitted.' : '**NOT RUN — LLAMA_BASE_URL is not set.** Every live item is UNVERIFIED; no behavior is guessed.'}\n> The deterministic HTTP fixture used by tests is a test double, not live-provider evidence.\n\n## Live observation register\n\n| Item | Status | Observation |\n| --- | --- | --- |\n${rows}\n\n## Deterministic mock fixture (verified test double only)\n\n- **verified:** \`GET /v1/models\` returns \`data[]\` with string ids and a numeric \`context_length\` fixture value.\n- **verified:** streaming fixtures use OpenAI-compatible \`choices[0].delta.content\`, separate \`delta.reasoning_content\`, \`finish_reason\`, final usage/timings metadata, and \`data: [DONE]\`.\n- **verified:** the fixture can return deterministic malformed chunks, HTTP failures, stalled streams, and cancellation gates for tests.\n- **UNVERIFIED:** these fixture choices do not establish what any live llama.cpp version or router does.\n\n## Limitations\n\n- Context budgeting and tokenization remain UNVERIFIED until a live probe establishes the endpoint and response shape; Phase 3 must not assume a tokenize endpoint or per-model context length.\n- Reasoning output depends on the model and llama.cpp \`--reasoning-format\` configuration; absence in one probe is not proof of universal absence.\n- The oversized-prompt probe is bounded and may not exceed a large live context; a successful response is not evidence that oversized prompts are accepted generally.\n- All upstream reads are byte-bounded and every upstream-derived note field is sanitized (control characters removed, length bounded, HTML and Markdown/table metacharacters escaped); a body that exceeds the bound is recorded as UNVERIFIED rather than read without limit.\n- Request deadlines stay active through body consumption; a stalled body yields UNVERIFIED notes rather than a hung probe. Stream behavior notes are verified only for cleanly completed streams; partial streams (timeout, buffer bound, or EOF without a terminal chunk) are UNVERIFIED with observed evidence preserved. Distinct finish reasons, listed models, and total detail length are capped with truncation reporting.\n- No credentials, raw upstream bodies, message contents, stack traces, or filesystem paths are written to this file.\n`;
 }
 
 async function main(): Promise<void> {
