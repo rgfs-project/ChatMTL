@@ -266,7 +266,10 @@ See contracts §6 and Phase 4 prompt.
   consumption: a timeout while reading the `/v1/models` body maps to
   `PROVIDER_TIMEOUT` (504), not `PROVIDER_ERROR`. `/v1/models` JSON reads and
   SSE event buffers are byte-bounded. Bounds apply incrementally and are
-  accounted in UTF-8 wire bytes (not UTF-16 code units): complete events are
+  accounted in UTF-8 wire bytes (not UTF-16 code units), with each line's
+  exact terminator length included: CRLF counts 2 terminator bytes, LF counts
+  1, and an unterminated EOF line counts 0 (no phantom newline byte). Complete
+  events are
   parsed first, every complete line — comments, `event:`/`id:`/`retry:`/
   unknown fields, and blank separators included — counts toward the per-batch
   bound before it is handled or discarded, and the byte cap applies only to
@@ -290,7 +293,9 @@ See contracts §6 and Phase 4 prompt.
   the probe parses complete events incrementally, accounts every complete line
   (including comments and other non-data fields) toward its per-batch bound
   before discarding it, applies its byte cap only to the unparsed leftover,
-  and counts everything in UTF-8 wire bytes, so a coalesced read whose
+  and counts everything in UTF-8 wire bytes with exact terminator lengths
+  (CRLF 2, LF 1, unterminated EOF 0) in both complete-line and data-payload
+  accounting, so a coalesced read whose
   terminal event is followed by oversized late lines is honored. HTTP error
   responses keep every principal streaming row **UNVERIFIED** (single-model
   and multi-model alike) and are recorded in a separate explicit
@@ -620,6 +625,27 @@ resolves`) is tested, not only `CLOSED → Cancel`.
   matching the provider contract. Zero, negative, and fractional values stay
   **UNVERIFIED** with the observed value recorded as negative evidence;
   valid positive-integer success and tokenize behavior are preserved.
+
+### Phase 2 sixth-review addendum (exact SSE terminator bytes)
+
+- **Exact terminator accounting (provider and probe)**: both readers now pass
+  the actual line terminator length into complete-line and data-payload
+  accounting — 2 bytes for CRLF, 1 for LF, 0 for an unterminated EOF line —
+  with the trailing `\r` stripped from line content at extraction. Data-payload
+  accounting previously added only 1 byte for CRLF data lines (undercounting by
+  1 byte per line), and EOF paths added a phantom newline byte that could
+  reject an exact-cap terminal line before it was honored; both are fixed.
+  Complete-line CRLF accounting was already numerically exact (the `\r` was
+  counted inside the wire-byte length) and is pinned by the new tests.
+- **Terminator regressions**: deterministic multi-read tests for both readers
+  cover repeated empty `data:\r\n` lines across separate reads tripping the
+  cumulative data-event cap at the exact wire-byte boundary (boundary run
+  honored, one-line-past run rejected — the latter fails against pre-fix
+  code), CRLF comment and non-data field complete-line boundaries with
+  just-over counterparts, and a valid terminal line exactly at the cap with no
+  trailing LF followed by EOF (honored with zero terminator bytes; fails
+  against pre-fix code) plus a one-byte-over counterpart. All prior
+  terminal-first, multibyte, oversized-line, and leftover tests still pass.
 
 ### Specification discrepancies (left for specification owners)
 
