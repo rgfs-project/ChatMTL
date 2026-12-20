@@ -3,6 +3,10 @@ import { loadEnvFile } from 'node:process';
 
 import { z } from 'zod';
 
+import { isCanonicalUuid } from '@shared/conversation';
+
+export const DEFAULT_LOCAL_USER_ID = '00000000-0000-0000-0000-000000000000';
+
 /** Defaults are applied by the resolvers below, including when no provider is configured. */
 export const PROVIDER_DEFAULTS = {
   timeoutMs: 120_000,
@@ -56,6 +60,10 @@ const EnvSchema = z.object({
   DATA_DIR: z.string().min(1).default('./data'),
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
+  LOCAL_USER_ID: z
+    .string()
+    .refine(isCanonicalUuid, 'must be a canonical lowercase UUID')
+    .optional(),
   LLAMA_BASE_URL: z
     .string()
     .refine(validBaseUrl, 'must be a valid HTTP(S) URL without credentials, query, or fragment')
@@ -153,4 +161,9 @@ export function resolveGenerationSettings(config: AppConfig): GenerationSettings
     cap: config.GENERATION_CAP ?? GENERATION_DEFAULTS.cap,
     heartbeatMs: config.SSE_HEARTBEAT_MS ?? GENERATION_DEFAULTS.heartbeatMs,
   };
+}
+
+/** Phase 3 identity is configuration-only, never request-derived (INV-14). */
+export function resolveLocalUserId(config: AppConfig): string {
+  return config.LOCAL_USER_ID ?? DEFAULT_LOCAL_USER_ID;
 }

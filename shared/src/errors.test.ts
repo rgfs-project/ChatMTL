@@ -3,8 +3,12 @@ import { describe, expect, it } from 'vitest';
 import { createErrorBody, ErrorCode } from './errors';
 
 describe('ErrorCode', () => {
-  it('exposes exactly the Phase 1 and Phase 2 error codes', () => {
+  it('exposes exactly the Phase 1 through Phase 3 error codes', () => {
     expect(Object.values(ErrorCode).sort()).toEqual([
+      'CONTEXT_TOO_LARGE',
+      'CONVERSATION_MALFORMED',
+      'GENERATION_CAPACITY',
+      'GENERATION_IN_PROGRESS',
       'GENERATION_NOT_FOUND',
       'INTERNAL',
       'MODEL_NOT_FOUND',

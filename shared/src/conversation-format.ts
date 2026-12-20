@@ -290,6 +290,17 @@ class StrictJsonScanner {
   }
 }
 
+export function strictJsonTextError(value: unknown): string | null {
+  if (!isUnicodeScalarString(value)) return 'JSON text must be Unicode-scalar text';
+  try {
+    JSON.parse(value) as unknown;
+    new StrictJsonScanner(value).scan();
+  } catch (error) {
+    return error instanceof Error ? error.message : 'Invalid JSON text';
+  }
+  return null;
+}
+
 export function toolArgumentsError(value: unknown): string | null {
   if (!isUnicodeScalarString(value)) return 'Tool arguments must be Unicode-scalar text';
   const length = codePointLength(value);

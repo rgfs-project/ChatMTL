@@ -45,4 +45,39 @@ export class AppError extends Error {
   static generationNotFound(message = 'Generation not found'): AppError {
     return new AppError(404, ErrorCode.GENERATION_NOT_FOUND, message);
   }
+
+  static conversationMalformed(message = 'Conversation is malformed'): AppError {
+    return new AppError(422, ErrorCode.CONVERSATION_MALFORMED, message);
+  }
+
+  static generationInProgress(details?: Record<string, unknown>): AppError {
+    return new AppError(
+      409,
+      ErrorCode.GENERATION_IN_PROGRESS,
+      'A generation is already in progress for this conversation',
+      details,
+    );
+  }
+
+  static generationCapacity(details?: Record<string, unknown>): AppError {
+    return new AppError(
+      409,
+      ErrorCode.GENERATION_CAPACITY,
+      'Generation capacity has been reached',
+      details,
+    );
+  }
+
+  static contextTooLarge(details?: Record<string, unknown>): AppError {
+    return new AppError(
+      422,
+      ErrorCode.CONTEXT_TOO_LARGE,
+      'The conversation exceeds the context budget',
+      details,
+    );
+  }
+
+  static internal(message = 'Internal server error', details?: Record<string, unknown>): AppError {
+    return new AppError(500, ErrorCode.INTERNAL, message, details);
+  }
 }
