@@ -33,4 +33,5 @@
 - Context budgeting and tokenization remain UNVERIFIED until a live probe establishes the endpoint and response shape; Phase 3 must not assume a tokenize endpoint or per-model context length.
 - Reasoning output depends on the model and llama.cpp `--reasoning-format` configuration; absence in one probe is not proof of universal absence.
 - The oversized-prompt probe is bounded and may not exceed a large live context; a successful response is not evidence that oversized prompts are accepted generally.
+- All upstream reads are byte-bounded and every upstream-derived note field is sanitized (control characters removed, length bounded, Markdown/table metacharacters escaped); a body that exceeds the bound is recorded as UNVERIFIED rather than read without limit.
 - No credentials, raw upstream bodies, message contents, stack traces, or filesystem paths are written to this file.

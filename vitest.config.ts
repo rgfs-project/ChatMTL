@@ -17,6 +17,7 @@ export default defineConfig({
       'server/**/*.test.ts',
       'shared/**/*.test.ts',
       'client/**/*.test.{ts,tsx}',
+      'scripts/**/*.test.ts',
       'scripts/**/*.test.mjs',
     ],
   },
