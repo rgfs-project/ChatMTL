@@ -46,6 +46,11 @@ const userRecordSchema = z.strictObject({
 
 const UUID_DIRECTORY = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
+const usersIndexSchema = z.record(
+  z.string().refine(isCanonicalUsername),
+  z.string().refine(isCanonicalUuid),
+);
+
 export interface PasswordHasher {
   hash(password: string): Promise<string>;
   verify(passwordHash: string, password: string): Promise<boolean>;
@@ -172,15 +177,17 @@ export class UserRegistry {
   }
 
   initialize(): Promise<void> {
-    this.initialization ??= (async () => {
-      await ensureDirectory(this.paths.dataDir);
-      await ensureDirectory(this.paths.systemDirectory());
-      const records = await this.loadCanonicalRecords();
-      await this.writeDerivedIndex(records);
-    })().catch((error: unknown) => {
-      this.logger?.error('user registry startup failed', { err: error });
-      throw error;
-    });
+    this.initialization ??= UserRegistry.registryLocks
+      .runExclusive(this.lockKey, async () => {
+        await ensureDirectory(this.paths.dataDir);
+        await ensureDirectory(this.paths.systemDirectory());
+        const records = await this.loadCanonicalRecords();
+        await this.writeDerivedIndex(records);
+      })
+      .catch((error: unknown) => {
+        this.logger?.error('user registry startup failed', { err: error });
+        throw error;
+      });
     return this.initialization;
   }
 
@@ -237,7 +244,6 @@ export class UserRegistry {
       usernames.set(normalized, record.id);
       records.set(record.id, record);
     }
-    this.usernameToId = usernames;
     return records;
   }
 
@@ -256,9 +262,25 @@ export class UserRegistry {
     this.usernameToId = new Map(ordered.map((record) => [record.username, record.id]));
   }
 
-  /** Rebuild only when the derived file disappeared after startup. */
+  /** Refresh the derived hint from disk; missing/invalid data is rebuilt. */
   private async ensureDerivedIndexLocked(): Promise<void> {
-    if (await pathExists(this.paths.usersIndexPath())) return;
+    let raw: string | null = null;
+    try {
+      raw = await readFile(this.paths.usersIndexPath(), 'utf8');
+    } catch (error) {
+      if (errorCode(error) !== 'ENOENT') throw error;
+    }
+    if (raw !== null) {
+      try {
+        const parsed = usersIndexSchema.safeParse(JSON.parse(raw) as unknown);
+        if (parsed.success) {
+          this.usernameToId = new Map(Object.entries(parsed.data));
+          return;
+        }
+      } catch {
+        // A derived file is never canonical evidence; rebuild it below.
+      }
+    }
     await this.writeDerivedIndex(await this.loadCanonicalRecords());
   }
 
@@ -304,7 +326,10 @@ export class UserRegistry {
     }
     return this.runExclusive(async () => {
       const records = await this.loadCanonicalRecords();
-      if (records.has(id) || this.usernameToId.has(username)) {
+      const usernameTaken = [...records.values()].some(
+        (record) => normalizeUsername(record.username) === username,
+      );
+      if (records.has(id) || usernameTaken) {
         throw AppError.conflict('Username or user id is already registered');
       }
       const directoryExists = await pathExists(this.paths.userDirectory(id));
@@ -343,7 +368,7 @@ export class UserRegistry {
     const userId = this.usernameToId.get(username);
     if (userId === undefined) return null;
     const record = await this.readRecord(userId);
-    if (record === null) return null;
+    if (record === null || normalizeUsername(record.username) !== username) return null;
     const valid = await this.passwordHasher.verify(record.passwordHash, password);
     if (!valid || record.status !== 'active') return null;
     return publicUser(record);

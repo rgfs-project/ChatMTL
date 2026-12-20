@@ -141,6 +141,11 @@ describe('canonical user accounts', () => {
       expect((result as PromiseRejectedResult).reason).toMatchObject({ code: ErrorCode.CONFLICT });
     }
     expect(await first.listPublicUsers()).toHaveLength(1);
+    const winner = results.find((result) => result.status === 'fulfilled');
+    if (winner?.status !== 'fulfilled') throw new Error('Missing registration winner');
+    for (const instance of [first, second]) {
+      expect((await instance.authenticate('UNIQUEUSER', 'x'))?.id).toBe(winner.value.id);
+    }
   });
 });
 
