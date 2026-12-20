@@ -214,6 +214,39 @@ export default function GenerationPanel() {
   );
 
   /**
+   * Advances the stream-operation epoch and aborts any in-flight fatal
+   * verification. Called before every terminal/state apply and on every new
+   * stream operation, so older async work can never overwrite newer state.
+   */
+  const fenceStreamWork = useCallback(() => {
+    streamOperationRef.current += 1;
+    fatalControllerRef.current?.abort();
+    fatalControllerRef.current = null;
+  }, []);
+
+  /**
+   * Shared missing-generation cleanup for fatal-GET 404 and cancel-404:
+   * forget the stored id, clear active id/snapshot/connection, mark the
+   * stale assistant message failed, and restore a usable composer state.
+   */
+  const clearMissingGeneration = useCallback(
+    (id: string) => {
+      forgetGenerationId();
+      const stale = snapshotRef.current;
+      activeIdRef.current = null;
+      setActiveId(null);
+      snapshotRef.current = null;
+      setSnapshot(null);
+      setConnection('idle');
+      if (stale !== null && stale.generationId === id) {
+        markAssistantFailed(stale.assistantMessageId);
+      }
+      setError('This generation is no longer available. You can send a new message.');
+    },
+    [markAssistantFailed],
+  );
+
+  /**
    * A permanently closed stream (EventSource CLOSED, e.g. the server answered
    * 404 for an evicted/missing generation) is fatal, not transient: verify
    * the record before choosing state. The verification GET carries its own
@@ -250,17 +283,7 @@ export default function GenerationPanel() {
           if (!owned()) return;
           if (isAbortError(requestError)) return;
           if (requestError instanceof GenerationHttpError && requestError.status === 404) {
-            forgetGenerationId();
-            const stale = snapshotRef.current;
-            activeIdRef.current = null;
-            setActiveId(null);
-            snapshotRef.current = null;
-            setSnapshot(null);
-            setConnection('idle');
-            if (stale !== null && stale.generationId === id) {
-              markAssistantFailed(stale.assistantMessageId);
-            }
-            setError('This generation is no longer available. You can send a new message.');
+            clearMissingGeneration(id);
             return;
           }
           // Non-404 verification failure: the generation's current status is
@@ -274,16 +297,14 @@ export default function GenerationPanel() {
         }
       })();
     },
-    [applySnapshot, markAssistantFailed],
+    [applySnapshot, clearMissingGeneration],
   );
 
   const connect = useCallback(
     (id: string) => {
       // A new stream operation owns observation now: fence and abort any
       // in-flight fatal verification so it cannot overwrite newer state.
-      streamOperationRef.current += 1;
-      fatalControllerRef.current?.abort();
-      fatalControllerRef.current = null;
+      fenceStreamWork();
       eventSourceRef.current?.close();
       eventSourceRef.current = null;
       if (typeof EventSource === 'undefined') {
@@ -315,6 +336,11 @@ export default function GenerationPanel() {
         if (!isCurrent()) return;
         try {
           const next = parseSnapshotData(data);
+          // A terminal snapshot is the newest evidence: fence older in-flight
+          // work (e.g. a verification GET) before applying it.
+          if (isTerminalGenerationState(next.state)) {
+            fenceStreamWork();
+          }
           applySnapshot(next);
           if (isTerminalGenerationState(next.state)) {
             setConnection('closed');
@@ -396,7 +422,7 @@ export default function GenerationPanel() {
         setConnection('reconnecting');
       };
     },
-    [applySnapshot, handleFatalStreamClosure],
+    [applySnapshot, fenceStreamWork, handleFatalStreamClosure],
   );
 
   useEffect(() => {
@@ -465,14 +491,12 @@ export default function GenerationPanel() {
     return () => {
       // Unmount fences every in-flight operation and aborts their requests.
       operationRef.current += 1;
-      streamOperationRef.current += 1;
+      fenceStreamWork();
       startControllerRef.current?.abort();
-      fatalControllerRef.current?.abort();
-      fatalControllerRef.current = null;
       eventSourceRef.current?.close();
       eventSourceRef.current = null;
     };
-  }, []);
+  }, [fenceStreamWork]);
 
   const running =
     activeId !== null &&
@@ -603,20 +627,31 @@ export default function GenerationPanel() {
     if (id === null || !running || cancelling) return;
     // Cancel is a newer stream operation: fence and abort any in-flight
     // fatal verification so it cannot resurrect a pre-cancel snapshot.
-    streamOperationRef.current += 1;
-    fatalControllerRef.current?.abort();
-    fatalControllerRef.current = null;
+    fenceStreamWork();
     setCancelling(true);
     setError(null);
     try {
       const next = await cancelGeneration(id);
       if (activeIdRef.current !== id) return;
+      // Re-fence immediately before applying: the current source may have
+      // emitted CLOSED during the await and started a new verification GET;
+      // without this, its older STREAMING snapshot could overwrite CANCELLED.
+      fenceStreamWork();
       applySnapshot(next);
       setConnection('closed');
       eventSourceRef.current?.close();
       eventSourceRef.current = null;
     } catch (requestError: unknown) {
-      if (!isAbortError(requestError)) setError(safeErrorMessage(requestError));
+      if (isAbortError(requestError) || activeIdRef.current !== id) return;
+      if (requestError instanceof GenerationHttpError && requestError.status === 404) {
+        // The record was evicted/missing: same cleanup as fatal-GET 404.
+        fenceStreamWork();
+        eventSourceRef.current?.close();
+        eventSourceRef.current = null;
+        clearMissingGeneration(id);
+        return;
+      }
+      setError(safeErrorMessage(requestError));
     } finally {
       setCancelling(false);
     }

@@ -856,4 +856,111 @@ describe('GenerationPanel', () => {
     expect(document.activeElement).toBe(send);
     expect(cancel.getAttribute('aria-disabled')).toBe('false');
   });
+
+  it('re-fences verification started during the cancel await (Cancel → CLOSED → cancel resolves → old GET resolves)', async () => {
+    await renderReady();
+    const source = await startGeneration();
+    act(() => {
+      source.open();
+      source.emit('snapshot', snapshot());
+    });
+
+    let resolveCancel!: (value: Response) => void;
+    const cancelResponse = new Promise<Response>((resolve) => {
+      resolveCancel = resolve;
+    });
+    let resolveVerify!: (value: Response) => void;
+    const verifyResponse = new Promise<Response>((resolve) => {
+      resolveVerify = resolve;
+    });
+    let verifySignal: AbortSignal | undefined;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url === '/api/generations/generation-1/cancel' && method === 'POST') {
+        return cancelResponse;
+      }
+      if (url === '/api/generations/generation-1' && method === 'GET') {
+        verifySignal = init?.signal as AbortSignal;
+        return verifyResponse;
+      }
+      return Promise.reject(new Error(`Unexpected fetch ${method} ${url}`));
+    });
+
+    // 1. Cancel starts; its POST is in flight.
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    // 2. The current source emits CLOSED during the await, starting a new
+    //    verification GET (captured at the post-fence epoch).
+    act(() => {
+      source.failClosed();
+    });
+    expect(verifySignal).toBeDefined();
+    // 3. The cancel POST resolves; CANCELLED is applied after re-fencing.
+    await act(async () => {
+      resolveCancel(
+        jsonResponse(
+          snapshot({
+            state: GenerationState.CANCELLED,
+            terminalStatus: GenerationState.CANCELLED,
+          }),
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect((await screen.findAllByText('Cancelled')).length).toBeGreaterThan(0);
+    expect(verifySignal?.aborted).toBe(true);
+    // 4. The older verification GET resolves with a pre-cancel STREAMING
+    //    snapshot: it must not overwrite the cancellation.
+    await act(async () => {
+      resolveVerify(jsonResponse(snapshot({ content: 'stale-verification' })));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.queryByText('stale-verification')).toBeNull();
+    expect((await screen.findAllByText('Cancelled')).length).toBeGreaterThan(0);
+    expect(screen.queryByText('Generation is streaming.')).toBeNull();
+  });
+
+  it('cleans up missing-generation state when Cancel returns 404 (evicted record)', async () => {
+    await renderReady();
+    const source = await startGeneration();
+    act(() => {
+      source.open();
+      source.emit('snapshot', snapshot({ content: 'partial answer' }));
+    });
+    expect(screen.getByText('Generation is streaming.')).toBeTruthy();
+
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url === '/api/generations/generation-1/cancel' && method === 'POST') {
+        return Promise.resolve(
+          jsonResponse(
+            { error: { code: 'GENERATION_NOT_FOUND', message: 'Generation not found' } },
+            404,
+          ),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected fetch ${method} ${url}`));
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Same cleanup as fatal-GET 404: active id, snapshot, stored id, and
+    // running/guard state are cleared with coherent copy.
+    expect(await screen.findByText(/no longer available/)).toBeTruthy();
+    expect(screen.getByText('No active generation.')).toBeTruthy();
+    expect(window.localStorage.getItem('chatds.phase2.generation')).toBeNull();
+    expect((await screen.findAllByText('Generation failed')).length).toBeGreaterThan(0);
+    expect(source.closed).toBe(true);
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'Next' } });
+    expect(screen.getByRole('button', { name: 'Send' }).getAttribute('aria-disabled')).toBe(
+      'false',
+    );
+  });
 });
