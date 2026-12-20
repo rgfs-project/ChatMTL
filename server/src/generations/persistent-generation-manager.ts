@@ -56,6 +56,7 @@ export type PersistentGenerationInput = z.infer<typeof persistentGenerationInput
 
 export interface PersistentGenerationRecord {
   id: string;
+  ownerId: string;
   conversationId: string;
   userMessageId: string;
   assistantMessageId: string;
@@ -412,6 +413,7 @@ export class PersistentGenerationManager {
         };
         const record: PersistentGenerationRecord = {
           id,
+          ownerId: this.storage.localUserId,
           conversationId,
           userMessageId,
           assistantMessageId,
@@ -854,6 +856,15 @@ export class PersistentGenerationManager {
     record.abortController?.abort();
     void this.provider?.cancel(id).catch(() => undefined);
     return this.finalize(record, GenerationState.CANCELLED);
+  }
+
+  /** Disable uses the same first-guarded-terminal path as explicit cancel. */
+  async cancelAll(): Promise<void> {
+    await Promise.all(
+      [...this.records.values()]
+        .filter((record) => !isTerminalGenerationState(record.state))
+        .map((record) => this.cancel(record.id)),
+    );
   }
 
   private handleDeletionMark(conversationId: string): void {
