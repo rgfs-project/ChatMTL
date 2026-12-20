@@ -117,7 +117,28 @@ describe('App health status UI', () => {
     expect(screen.queryByText('The server returned an error.')).toBeNull();
   });
 
-  it('does not misreport a malformed success response as a network failure', async () => {
+  it.each([
+    ['null', null],
+    ['missing fields', {}],
+    ['a missing version', { status: 'ok' }],
+    ['a missing status', { version: '0.1.0' }],
+    ['a wrong version type', { status: 'ok', version: 42 }],
+    ['a wrong status type', { status: 200, version: '0.1.0' }],
+    ['the wrong status', { status: 'error', version: '0.1.0' }],
+    ['an extra field', { status: 'ok', version: '0.1.0', extra: true }],
+  ])('shows the safe invalid-response state for %s', async (_label, body) => {
+    fetchMock.mockResolvedValue(jsonResponse(body));
+
+    render(<App />);
+
+    expect(await screen.findByText('The server returned an invalid response.')).toBeTruthy();
+    expect(screen.getByText('Select Check again to retry.')).toBeTruthy();
+    expect(screen.queryByText('Server is running.')).toBeNull();
+    expect(screen.queryByText(/Version/)).toBeNull();
+    expect(screen.queryByText('Cannot connect to the server.')).toBeNull();
+  });
+
+  it('does not misreport malformed JSON as a network failure', async () => {
     fetchMock.mockResolvedValue({
       ok: true,
       status: 200,

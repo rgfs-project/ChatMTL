@@ -1,5 +1,5 @@
 import type { ApiErrorBody } from '@shared/errors';
-import type { HealthResponse } from '@shared/health';
+import { isHealthResponse, type HealthResponse } from '@shared/health';
 
 /** Works across browser/jsdom realms where DOMException may not extend Error. */
 export function isAbortError(error: unknown): boolean {
@@ -27,12 +27,20 @@ export class HealthNetworkError extends Error {
   }
 }
 
+/** Malformed JSON or a success body that does not match HealthResponse. */
+export class HealthResponseError extends Error {
+  constructor() {
+    super('Invalid health response');
+    this.name = 'HealthResponseError';
+  }
+}
+
 /**
  * Calls GET /api/health on the same origin (the Vite dev server proxies
  * /api to Express). HTTP failures throw HealthHttpError carrying a safe
  * canonical API message when one is present. Fetch rejections throw
- * HealthNetworkError (except aborts), so malformed success responses are not
- * mislabeled as connectivity failures.
+ * HealthNetworkError (except aborts). Success bodies are parsed as unknown
+ * and validated before they can reach the UI as HealthResponse values.
  */
 export async function fetchHealth(signal?: AbortSignal): Promise<HealthResponse> {
   let response: Response;
@@ -61,5 +69,14 @@ export async function fetchHealth(signal?: AbortSignal): Promise<HealthResponse>
     throw new HealthHttpError(response.status, message);
   }
 
-  return (await response.json()) as HealthResponse;
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch {
+    throw new HealthResponseError();
+  }
+  if (!isHealthResponse(body)) {
+    throw new HealthResponseError();
+  }
+  return body;
 }
