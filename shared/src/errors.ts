@@ -1,14 +1,18 @@
 /**
  * Canonical API error contract (contracts §5).
  *
- * Phase 1 introduces only the codes this phase uses. Later phases extend this
- * table; they never redefine existing codes.
+ * Each phase adds only the codes it uses; existing codes are never redefined.
  */
 export const ErrorCode = {
   VALIDATION: 'VALIDATION',
   NOT_FOUND: 'NOT_FOUND',
   PAYLOAD_TOO_LARGE: 'PAYLOAD_TOO_LARGE',
   INTERNAL: 'INTERNAL',
+  PROVIDER_UNAVAILABLE: 'PROVIDER_UNAVAILABLE',
+  PROVIDER_ERROR: 'PROVIDER_ERROR',
+  PROVIDER_TIMEOUT: 'PROVIDER_TIMEOUT',
+  MODEL_NOT_FOUND: 'MODEL_NOT_FOUND',
+  GENERATION_NOT_FOUND: 'GENERATION_NOT_FOUND',
 } as const;
 
 export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode];

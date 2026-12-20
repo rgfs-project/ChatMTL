@@ -3,21 +3,78 @@ import { loadEnvFile } from 'node:process';
 
 import { z } from 'zod';
 
+/** Defaults are applied by the resolvers below, including when no provider is configured. */
+export const PROVIDER_DEFAULTS = {
+  timeoutMs: 120_000,
+  defaultContextTokens: 4_096,
+  maxOutputTokens: 2_048,
+} as const;
+
+export const GENERATION_DEFAULTS = {
+  retentionMs: 3_600_000,
+  cap: 100,
+  heartbeatMs: 15_000,
+} as const;
+
+function validBaseUrl(value: string): boolean {
+  if (value.trim() !== value) return false;
+  try {
+    const url = new URL(value);
+    return (
+      (url.protocol === 'http:' || url.protocol === 'https:') &&
+      url.username === '' &&
+      url.password === '' &&
+      url.search === '' &&
+      url.hash === ''
+    );
+  } catch {
+    return false;
+  }
+}
+
+const optionalPositiveInt = z.coerce.number().int().positive();
+const optionalNonNegativeInt = z.coerce.number().int().nonnegative();
+
 /**
- * Environment configuration (phase-01).
+ * Environment configuration (phase-01 + phase-02).
  *
- * One module validates the environment exactly once at boot and fails fast
- * with a clear message. Later phases add their variables to EnvSchema and
- * .env.example; nothing reads process.env directly anywhere else.
+ * Phase 2 variables are optional so a health-only/dev server can still boot
+ * without a provider. Once LLAMA_BASE_URL is set, resolveProviderSettings()
+ * supplies the documented defaults. Empty strings are treated as unset.
  */
 const EnvSchema = z.object({
   PORT: z.coerce.number().int().min(0).max(65535).default(3000),
   DATA_DIR: z.string().min(1).default('./data'),
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
+  LLAMA_BASE_URL: z
+    .string()
+    .refine(validBaseUrl, 'must be a valid HTTP(S) URL without credentials, query, or fragment')
+    .optional(),
+  LLAMA_API_KEY: z.string().min(1).optional(),
+  PROVIDER_TIMEOUT_MS: optionalPositiveInt.optional(),
+  DEFAULT_CONTEXT_TOKENS: optionalPositiveInt.optional(),
+  MAX_OUTPUT_TOKENS: optionalPositiveInt.optional(),
+  GENERATION_TTL_MS: optionalNonNegativeInt.optional(),
+  GENERATION_CAP: optionalPositiveInt.optional(),
+  SSE_HEARTBEAT_MS: optionalPositiveInt.max(15_000).optional(),
 });
 
 export type AppConfig = z.infer<typeof EnvSchema>;
+
+export interface ProviderSettings {
+  baseUrl: string;
+  apiKey?: string;
+  timeoutMs: number;
+  defaultContextTokens: number;
+  maxOutputTokens: number;
+}
+
+export interface GenerationSettings {
+  retentionMs: number;
+  cap: number;
+  heartbeatMs: number;
+}
 
 export class ConfigError extends Error {
   constructor(problems: string[]) {
@@ -48,7 +105,8 @@ export function loadDotEnvFile(path = '.env'): boolean {
 /**
  * Validates the environment and returns the typed config. Empty strings are
  * treated as unset so defaults apply. Throws ConfigError listing every
- * problem found.
+ * problem found. Phase 1's four-key result remains unchanged when no Phase 2
+ * variables are present; provider defaults are resolved separately.
  */
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const cleaned = Object.fromEntries(
@@ -64,4 +122,26 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     );
   }
   return parsed.data;
+}
+
+/** Returns null when generation is not configured; never exposes the API key in logs. */
+export function resolveProviderSettings(config: AppConfig): ProviderSettings | null {
+  if (config.LLAMA_BASE_URL === undefined) {
+    return null;
+  }
+  return {
+    baseUrl: config.LLAMA_BASE_URL,
+    apiKey: config.LLAMA_API_KEY,
+    timeoutMs: config.PROVIDER_TIMEOUT_MS ?? PROVIDER_DEFAULTS.timeoutMs,
+    defaultContextTokens: config.DEFAULT_CONTEXT_TOKENS ?? PROVIDER_DEFAULTS.defaultContextTokens,
+    maxOutputTokens: config.MAX_OUTPUT_TOKENS ?? PROVIDER_DEFAULTS.maxOutputTokens,
+  };
+}
+
+export function resolveGenerationSettings(config: AppConfig): GenerationSettings {
+  return {
+    retentionMs: config.GENERATION_TTL_MS ?? GENERATION_DEFAULTS.retentionMs,
+    cap: config.GENERATION_CAP ?? GENERATION_DEFAULTS.cap,
+    heartbeatMs: config.SSE_HEARTBEAT_MS ?? GENERATION_DEFAULTS.heartbeatMs,
+  };
 }

@@ -3,11 +3,16 @@ import { describe, expect, it } from 'vitest';
 import { createErrorBody, ErrorCode } from './errors';
 
 describe('ErrorCode', () => {
-  it('exposes exactly the Phase 1 error codes', () => {
+  it('exposes exactly the Phase 1 and Phase 2 error codes', () => {
     expect(Object.values(ErrorCode).sort()).toEqual([
+      'GENERATION_NOT_FOUND',
       'INTERNAL',
+      'MODEL_NOT_FOUND',
       'NOT_FOUND',
       'PAYLOAD_TOO_LARGE',
+      'PROVIDER_ERROR',
+      'PROVIDER_TIMEOUT',
+      'PROVIDER_UNAVAILABLE',
       'VALIDATION',
     ]);
   });

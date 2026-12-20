@@ -1,0 +1,425 @@
+import { ErrorCode } from '@shared/errors';
+import { createModelInfo, type ModelInfo } from '@shared/generation';
+
+import type { ProviderSettings } from '../config';
+import { ProviderCancelledError, ProviderError, normalizeProviderError } from './errors';
+import type { Provider, ProviderChatRequest, ProviderStreamCallbacks } from './types';
+
+const MAX_PROVIDER_EVENT_BYTES = 1_000_000;
+
+export interface LlamaCppProviderOptions {
+  baseUrl: string;
+  apiKey?: string;
+  timeoutMs?: number;
+  defaultContextTokens?: number;
+  maxOutputTokens?: number;
+  /** Injection point for tests; production uses the native Node fetch. */
+  fetchImpl?: typeof fetch;
+}
+
+interface ParsedChunk {
+  content: string;
+  reasoning: string;
+  finishReason: string | null;
+  done: boolean;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function hasControlCharacters(value: string): boolean {
+  return [...value].some((character) => {
+    const code = character.charCodeAt(0);
+    return code <= 31 || code === 127;
+  });
+}
+
+function validModelId(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= 256 &&
+    !hasControlCharacters(value)
+  );
+}
+
+function optionalContextLength(record: Record<string, unknown>): number | undefined {
+  const value = record.contextLength ?? record.context_length ?? record.n_ctx;
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) {
+    throw new ProviderError(ErrorCode.PROVIDER_ERROR);
+  }
+  return value;
+}
+
+function parseModelsPayload(payload: unknown): ModelInfo[] {
+  if (!isRecord(payload) || !Array.isArray(payload.data)) {
+    throw new ProviderError(ErrorCode.PROVIDER_ERROR);
+  }
+  const models: ModelInfo[] = [];
+  const ids = new Set<string>();
+  for (const value of payload.data) {
+    if (!isRecord(value) || !validModelId(value.id)) {
+      throw new ProviderError(ErrorCode.PROVIDER_ERROR);
+    }
+    if (ids.has(value.id)) {
+      throw new ProviderError(ErrorCode.PROVIDER_ERROR);
+    }
+    ids.add(value.id);
+    models.push(createModelInfo(value.id, optionalContextLength(value)));
+  }
+  return models;
+}
+
+function parseChunkPayload(data: string): ParsedChunk {
+  if (data === '[DONE]') {
+    return { content: '', reasoning: '', finishReason: null, done: true };
+  }
+
+  let payload: unknown;
+  try {
+    payload = JSON.parse(data);
+  } catch {
+    throw new ProviderError(ErrorCode.PROVIDER_ERROR);
+  }
+  if (!isRecord(payload)) {
+    throw new ProviderError(ErrorCode.PROVIDER_ERROR);
+  }
+
+  // llama.cpp/OpenAI-compatible servers can send a final usage/timings-only
+  // chunk. It is metadata for the probe, not content for the browser.
+  if (!Array.isArray(payload.choices)) {
+    if (isRecord(payload.usage) || isRecord(payload.timings)) {
+      return { content: '', reasoning: '', finishReason: null, done: false };
+    }
+    throw new ProviderError(ErrorCode.PROVIDER_ERROR);
+  }
+  if (payload.choices.length === 0) {
+    if (isRecord(payload.usage) || isRecord(payload.timings)) {
+      return { content: '', reasoning: '', finishReason: null, done: false };
+    }
+    throw new ProviderError(ErrorCode.PROVIDER_ERROR);
+  }
+
+  const choice: unknown = payload.choices[0];
+  if (!isRecord(choice) || !isRecord(choice.delta)) {
+    throw new ProviderError(ErrorCode.PROVIDER_ERROR);
+  }
+  const delta = choice.delta;
+  if (
+    (delta.content !== undefined && delta.content !== null && typeof delta.content !== 'string') ||
+    (delta.reasoning_content !== undefined &&
+      delta.reasoning_content !== null &&
+      typeof delta.reasoning_content !== 'string')
+  ) {
+    throw new ProviderError(ErrorCode.PROVIDER_ERROR);
+  }
+  if (
+    choice.finish_reason !== undefined &&
+    choice.finish_reason !== null &&
+    typeof choice.finish_reason !== 'string'
+  ) {
+    throw new ProviderError(ErrorCode.PROVIDER_ERROR);
+  }
+
+  return {
+    content: typeof delta.content === 'string' ? delta.content : '',
+    reasoning: typeof delta.reasoning_content === 'string' ? delta.reasoning_content : '',
+    finishReason: typeof choice.finish_reason === 'string' ? choice.finish_reason : null,
+    done: false,
+  };
+}
+
+/**
+ * Reads an upstream SSE body without ever exposing its raw events to callers.
+ * The callback returns true for [DONE], allowing the reader to stop cleanly.
+ */
+async function consumeProviderSse(
+  response: Response,
+  onData: (data: string) => boolean,
+): Promise<void> {
+  if (response.body === null) {
+    throw new ProviderError(ErrorCode.PROVIDER_ERROR);
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let dataLines: string[] = [];
+  let dataSize = 0;
+  let stopped = false;
+
+  const dispatch = (): boolean => {
+    if (dataLines.length === 0) return false;
+    const data = dataLines.join('\n');
+    dataLines = [];
+    dataSize = 0;
+    return onData(data);
+  };
+
+  const consumeLine = (line: string): boolean => {
+    const normalized = line.endsWith('\r') ? line.slice(0, -1) : line;
+    if (normalized === '') return dispatch();
+    if (normalized.startsWith(':')) return false;
+    if (normalized.startsWith('data:')) {
+      let value = normalized.slice(5);
+      if (value.startsWith(' ')) value = value.slice(1);
+      dataLines.push(value);
+      dataSize += value.length + 1;
+      if (dataSize > MAX_PROVIDER_EVENT_BYTES) {
+        throw new ProviderError(ErrorCode.PROVIDER_ERROR);
+      }
+    }
+    return false;
+  };
+
+  const consumeBuffer = (final = false): boolean => {
+    let newlineIndex: number;
+    while ((newlineIndex = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, newlineIndex);
+      buffer = buffer.slice(newlineIndex + 1);
+      if (consumeLine(line)) return true;
+    }
+    if (final && buffer.length > 0) {
+      const line = buffer;
+      buffer = '';
+      if (consumeLine(line)) return true;
+    }
+    if (final && dataLines.length > 0) return dispatch();
+    return false;
+  };
+
+  try {
+    while (!stopped) {
+      const result = await reader.read();
+      if (result.done) {
+        buffer += decoder.decode();
+        stopped = consumeBuffer(true);
+        break;
+      }
+      buffer += decoder.decode(result.value, { stream: true });
+      if (buffer.length > MAX_PROVIDER_EVENT_BYTES) {
+        throw new ProviderError(ErrorCode.PROVIDER_ERROR);
+      }
+      stopped = consumeBuffer();
+    }
+    if (stopped) {
+      try {
+        await reader.cancel();
+      } catch {
+        // The upstream may already have closed; cancellation is best-effort.
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+/** OpenAI-compatible llama.cpp provider; all credentials stay in this server module. */
+export class LlamaCppProvider implements Provider {
+  readonly defaultContextTokens: number;
+  readonly maxOutputTokens: number;
+  private readonly baseUrl: string;
+  private readonly apiKey: string | undefined;
+  private readonly timeoutMs: number;
+  private readonly fetchImpl: typeof fetch;
+  private readonly controllers = new Map<string, AbortController>();
+
+  constructor(options: LlamaCppProviderOptions | ProviderSettings) {
+    let baseUrl: string;
+    try {
+      const parsed = new URL(options.baseUrl);
+      if (
+        (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+        parsed.username !== '' ||
+        parsed.password !== '' ||
+        parsed.search !== '' ||
+        parsed.hash !== ''
+      ) {
+        throw new Error('invalid');
+      }
+      baseUrl = options.baseUrl.replace(/\/+$/, '');
+    } catch {
+      throw new TypeError('Invalid llama.cpp base URL');
+    }
+    this.baseUrl = baseUrl;
+    this.apiKey = options.apiKey;
+    this.timeoutMs = options.timeoutMs ?? 120_000;
+    this.defaultContextTokens = options.defaultContextTokens ?? 4_096;
+    this.maxOutputTokens = options.maxOutputTokens ?? 2_048;
+    this.fetchImpl = ('fetchImpl' in options ? options.fetchImpl : undefined) ?? fetch;
+    if (
+      !Number.isInteger(this.timeoutMs) ||
+      this.timeoutMs <= 0 ||
+      !Number.isInteger(this.defaultContextTokens) ||
+      this.defaultContextTokens <= 0 ||
+      !Number.isInteger(this.maxOutputTokens) ||
+      this.maxOutputTokens <= 0
+    ) {
+      throw new TypeError('Invalid llama.cpp provider limits');
+    }
+  }
+
+  private endpoint(path: string): string {
+    return `${this.baseUrl}${path}`;
+  }
+
+  private headers(accept: string): Record<string, string> {
+    const headers: Record<string, string> = { Accept: accept };
+    if (this.apiKey !== undefined) {
+      headers.Authorization = `Bearer ${this.apiKey}`;
+    }
+    return headers;
+  }
+
+  private timeout(onTimeout: () => void): ReturnType<typeof setTimeout> {
+    const timer = setTimeout(onTimeout, this.timeoutMs);
+    timer.unref?.();
+    return timer;
+  }
+
+  async listModels(): Promise<ModelInfo[]> {
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = this.timeout(() => {
+      timedOut = true;
+      controller.abort();
+    });
+    try {
+      let response: Response;
+      try {
+        response = await this.fetchImpl(this.endpoint('/v1/models'), {
+          method: 'GET',
+          headers: this.headers('application/json'),
+          signal: controller.signal,
+        });
+      } catch {
+        if (timedOut) throw new ProviderError(ErrorCode.PROVIDER_TIMEOUT);
+        if (controller.signal.aborted) throw new ProviderCancelledError();
+        throw new ProviderError(ErrorCode.PROVIDER_UNAVAILABLE);
+      }
+      if (!response.ok) {
+        try {
+          await response.body?.cancel();
+        } catch {
+          // Do not read or retain an upstream error body.
+        }
+        throw new ProviderError(ErrorCode.PROVIDER_ERROR);
+      }
+      let payload: unknown;
+      try {
+        payload = await response.json();
+      } catch {
+        throw new ProviderError(ErrorCode.PROVIDER_ERROR);
+      }
+      return parseModelsPayload(payload);
+    } catch (error) {
+      throw normalizeProviderError(error);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async streamChat(
+    request: ProviderChatRequest,
+    callbacks: ProviderStreamCallbacks,
+  ): Promise<void> {
+    if (this.controllers.has(request.requestId)) {
+      throw new ProviderError(ErrorCode.PROVIDER_ERROR);
+    }
+    const controller = new AbortController();
+    this.controllers.set(request.requestId, controller);
+    let timedOut = false;
+    let terminalSeen = false;
+    const timer = this.timeout(() => {
+      timedOut = true;
+      controller.abort();
+    });
+
+    try {
+      let response: Response;
+      try {
+        response = await this.fetchImpl(this.endpoint('/v1/chat/completions'), {
+          method: 'POST',
+          headers: {
+            ...this.headers('text/event-stream'),
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            model: request.model,
+            messages: request.messages.map((message) => ({
+              role: message.role,
+              content: message.content,
+            })),
+            stream: true,
+            max_tokens: request.maxOutputTokens,
+          }),
+          signal: controller.signal,
+        });
+      } catch {
+        if (timedOut) throw new ProviderError(ErrorCode.PROVIDER_TIMEOUT);
+        if (controller.signal.aborted) throw new ProviderCancelledError();
+        throw new ProviderError(ErrorCode.PROVIDER_UNAVAILABLE);
+      }
+
+      if (!response.ok) {
+        try {
+          await response.body?.cancel();
+        } catch {
+          // Never consume an upstream error body into an API-facing error.
+        }
+        throw new ProviderError(ErrorCode.PROVIDER_ERROR);
+      }
+      const contentType = response.headers.get('content-type') ?? '';
+      if (!contentType.toLowerCase().includes('text/event-stream')) {
+        try {
+          await response.body?.cancel();
+        } catch {
+          // Ignore body cancellation failures.
+        }
+        throw new ProviderError(ErrorCode.PROVIDER_ERROR);
+      }
+
+      try {
+        await consumeProviderSse(response, (data) => {
+          const chunk = parseChunkPayload(data);
+          if (chunk.done) {
+            terminalSeen = true;
+            return true;
+          }
+          if (chunk.finishReason !== null) {
+            terminalSeen = true;
+          }
+          if (chunk.reasoning.length > 0) {
+            callbacks.onReasoning(chunk.reasoning);
+          }
+          if (chunk.content.length > 0) {
+            callbacks.onContent(chunk.content);
+          }
+          return false;
+        });
+      } catch (error) {
+        if (timedOut) throw new ProviderError(ErrorCode.PROVIDER_TIMEOUT);
+        if (controller.signal.aborted) throw new ProviderCancelledError();
+        throw normalizeProviderError(error);
+      }
+      if (!terminalSeen) {
+        throw new ProviderError(ErrorCode.PROVIDER_ERROR);
+      }
+    } catch (error) {
+      throw normalizeProviderError(error);
+    } finally {
+      clearTimeout(timer);
+      this.controllers.delete(request.requestId);
+    }
+  }
+
+  async cancel(requestId: string): Promise<void> {
+    const controller = this.controllers.get(requestId);
+    if (controller !== undefined && !controller.signal.aborted) {
+      controller.abort();
+    }
+  }
+}
