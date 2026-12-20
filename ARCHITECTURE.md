@@ -224,23 +224,29 @@ Phase reports are delivered at the end of each phase and stored in the git histo
   and an exact health DTO/version assertion.
 - CI runs all gates on `ubuntu-latest` and `windows-latest` with a 20-minute
   timeout. POSIX smoke cleanup uses a detached process group with SIGTERM and
-  SIGKILL escalation. Windows preflights encoded CIM capture and taskkill,
-  records PID/creation-tick identities, terminates the matching direct root
-  tree, then re-captures and terminates only exact surviving identities
-  leaf-first under one absolute deadline. A second listening generation fails
-  as out of scope. Temporary `DATA_DIR` is preserved whenever cleanup cannot
-  be verified.
+  SIGKILL escalation. Windows captures a creation window around the actual
+  spawn and, before adopting any root or descendant, requires the expected
+  parent PID (`process.pid`), executable name and full normalized argv derived
+  from `process.execPath` plus saved args, and creation ticks inside that
+  window. First-capture absence, reuse, or ambiguity permits no kills and
+  preserves `DATA_DIR`. Later captures revalidate the established root before
+  tree termination. Once it exits, the descendant set is frozen: only previously
+  verified exact identities may be individually terminated after fresh checks;
+  replacement roots and new or reused descendants are never adopted. Cleanup
+  has one absolute deadline, and a second listening generation fails as out of
+  scope.
 - The dev smoke proves direct startup and HTTP serving only. It does **not**
-  prove `concurrently`, Vite proxy interaction, or watch reload. Windows
-  cleanup can verify only captured identities: a descendant outside the
-  captured parent chain, or a process whose identity cannot be confirmed, is
-  left untouched and reported as a residual limitation. Snapshot/taskkill is
-  not atomic, so creation ticks and command identity reduce but cannot eliminate
-  PID-reuse risk. Port checks never select a kill target; a surviving HTTP
-  listener fails the check, but a non-listening unrecorded child could escape
-  detection. CIM/taskkill preflight failure aborts before spawn. Real
-  POSIX-signal behavior is asserted only on POSIX, not Windows, and real
-  screen-reader behavior remains unverified.
+  prove `concurrently`, Vite proxy interaction, or watch reload. Snapshot and
+  taskkill remain non-atomic, so spawn validation cannot eliminate the
+  capture-to-kill TOCTOU window. New descendants appearing after root exit are
+  not adopted or killed and may escape detection, especially if non-listening.
+  Port checks never select a kill target; a surviving HTTP listener fails the
+  check. If the root cannot be positively identified, cleanup fails closed
+  without tree taskkill and preserves `DATA_DIR`, leaving any unidentified
+  process for manual owner cleanup rather than risking an unrelated kill.
+  CIM/taskkill preflight failure aborts before spawn. Real POSIX-signal behavior
+  is asserted only on POSIX, not Windows, and real screen-reader behavior
+  remains unverified.
 
 ### Specification discrepancies (left for specification owners)
 

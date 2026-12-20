@@ -7,13 +7,16 @@
  * deliberately avoids npm/cmd wrappers. It checks direct startup and HTTP
  * serving only; it does NOT prove concurrently, proxy, or watch-reload behavior.
  *
- * Cleanup is limited to the spawned tree:
+ * Cleanup is limited to the positively identified spawned tree:
  * - POSIX: detached process group, SIGTERM deadline, then SIGKILL escalation.
- * - Windows: capture root/descendant identities with CIM while the root is
- *   alive, taskkill the matching root tree, then re-capture and terminate only
- *   exact recorded identities that survive under one absolute deadline.
- *   PID-reused/unknown processes are never kill targets. Port checks are
- *   verification only, and DATA_DIR is preserved if cleanup is unverified.
+ * - Windows: before any recording or tree kill, validate the root's parent PID,
+ *   executable, full normalized argv, and creation time against this spawn.
+ *   First-capture absence/reuse/ambiguity adopts nothing and permits no kills.
+ *   Later captures revalidate the established root. Once it exits, the
+ *   descendant set is frozen; only previously verified exact identities may be
+ *   individually terminated after fresh checks. Replacement roots and new or
+ *   reused descendants are never adopted. Snapshots remain non-atomic. Port
+ *   checks never select kills, and DATA_DIR is preserved on uncertainty.
  */
 import { Buffer } from 'node:buffer';
 import { spawn, spawnSync } from 'node:child_process';
@@ -23,9 +26,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import {
+  cleanupWindowsProcessTree,
+  createSpawnExpectation,
+  createWindowsProcessTracker,
+  windowsTicksFromUnixMs,
+} from './windows-process-identity.mjs';
+
 const root = fileURLToPath(new URL('..', import.meta.url));
 const START_TIMEOUT_MS = 20_000;
 const CLEANUP_TIMEOUT_MS = 15_000;
+const ROOT_CREATION_WINDOW_SKEW_MS = 1_000;
 const POLL_MS = 50;
 
 class VerifyError extends Error {}
@@ -124,8 +135,8 @@ function captureOutput(child) {
   };
 }
 
-const WINDOWS_PROCESS_QUERY = `
-$rows = @(Get-CimInstance Win32_Process | Select-Object @{n='processId';e={$_.ProcessId}},@{n='parentProcessId';e={$_.ParentProcessId}},@{n='name';e={$_.Name}},@{n='commandLine';e={$_.CommandLine}},@{n='creationTicks';e={$_.CreationDate.Ticks.ToString()}})
+export const WINDOWS_PROCESS_QUERY = `
+$rows = @(Get-CimInstance Win32_Process | Select-Object @{n='processId';e={$_.ProcessId}},@{n='parentProcessId';e={$_.ParentProcessId}},@{n='name';e={$_.Name}},@{n='commandLine';e={$_.CommandLine}},@{n='creationTicks';e={$_.CreationDate.ToUniversalTime().Ticks.ToString()}})
 ConvertTo-Json -InputObject $rows -Compress
 `;
 const WINDOWS_PROCESS_ENCODED = Buffer.from(WINDOWS_PROCESS_QUERY, 'utf16le').toString('base64');
@@ -193,92 +204,6 @@ function preflightWindows() {
   }
 }
 
-function findProcessTree(rows, rootPid) {
-  const byParent = new Map();
-  for (const row of rows) {
-    const children = byParent.get(row.parentProcessId) ?? [];
-    children.push(row);
-    byParent.set(row.parentProcessId, children);
-  }
-
-  const rootRecord = rows.find((row) => row.processId === rootPid) ?? null;
-  const descendants = [];
-  const seen = new Set([rootPid]);
-  const queue = [{ processId: rootPid, depth: 0 }];
-  while (queue.length > 0) {
-    const current = queue.shift();
-    for (const child of byParent.get(current.processId) ?? []) {
-      if (seen.has(child.processId)) continue;
-      seen.add(child.processId);
-      const record = { ...child, depth: current.depth + 1 };
-      descendants.push(record);
-      queue.push({ processId: child.processId, depth: current.depth + 1 });
-    }
-  }
-  return { root: rootRecord, descendants };
-}
-
-function sameIdentity(left, right) {
-  return (
-    left.processId === right.processId &&
-    left.creationTicks === right.creationTicks &&
-    left.name === right.name &&
-    (left.commandLine ?? null) === (right.commandLine ?? null)
-  );
-}
-
-function createWindowsTracker(rootPid) {
-  let rootIdentity = null;
-  const descendants = new Map();
-
-  function remember(tree) {
-    if (tree.root !== null) {
-      if (rootIdentity === null) {
-        rootIdentity = tree.root;
-      } else if (!sameIdentity(rootIdentity, tree.root)) {
-        fail(`root PID ${rootPid} was reused; refusing to kill the replacement process`);
-      }
-    }
-    for (const record of tree.descendants) {
-      const key = `${record.processId}:${record.creationTicks}`;
-      const previous = descendants.get(key);
-      if (previous === undefined || record.depth > previous.depth) {
-        descendants.set(key, record);
-      }
-    }
-  }
-
-  return {
-    capture(timeoutMs = 10_000) {
-      const rows = readWindowsProcesses(timeoutMs);
-      const tree = findProcessTree(rows, rootPid);
-      remember(tree);
-      return { rows, tree };
-    },
-    records() {
-      return rootIdentity === null
-        ? [...descendants.values()]
-        : [{ ...rootIdentity, depth: 0 }, ...descendants.values()];
-    },
-    rootIdentity: () => rootIdentity,
-  };
-}
-
-function survivingIdentities(records, rows) {
-  const survivors = [];
-  const reused = [];
-  for (const record of records) {
-    const current = rows.find((row) => row.processId === record.processId);
-    if (current === undefined) continue;
-    if (sameIdentity(record, current)) {
-      survivors.push(record);
-    } else {
-      reused.push(record);
-    }
-  }
-  return { survivors, reused };
-}
-
 function runTaskkill(pid, tree, timeoutMs = 10_000) {
   const args = ['/PID', String(pid), '/F'];
   if (tree) args.push('/T');
@@ -288,71 +213,6 @@ function runTaskkill(pid, tree, timeoutMs = 10_000) {
     timeout: Math.max(1, timeoutMs),
     windowsHide: true,
   });
-}
-
-function remainingMs(deadline) {
-  const remaining = deadline - Date.now();
-  if (remaining <= 0) {
-    fail('Windows cleanup exceeded its absolute deadline');
-  }
-  return remaining;
-}
-
-async function cleanupWindows(tracker, rootPid) {
-  const deadline = Date.now() + CLEANUP_TIMEOUT_MS;
-  // Capture immediately before termination while the root can still be
-  // identity-checked. Only this direct tree is eligible for taskkill /T.
-  const { tree } = tracker.capture(remainingMs(deadline));
-  const rootIdentity = tracker.rootIdentity();
-  if (tree.root !== null && rootIdentity !== null && sameIdentity(tree.root, rootIdentity)) {
-    const result = runTaskkill(rootPid, true, remainingMs(deadline));
-    if (result.error) {
-      fail(`Windows root tree taskkill could not start: ${result.error.message}`);
-    }
-    if (result.status !== 0) {
-      // Fall back to exact-identity, leaf-first termination below.
-      console.log(
-        `verify:dev: root tree taskkill returned ${result.status}; verifying descendants`,
-      );
-    }
-  }
-
-  let survivors = [];
-  let reused = [];
-  while (Date.now() < deadline) {
-    const { rows } = tracker.capture(remainingMs(deadline));
-    const current = survivingIdentities(tracker.records(), rows);
-    survivors = current.survivors;
-    reused = current.reused;
-    if (survivors.length === 0) {
-      console.log(
-        `verify:dev: cleanup verified ${tracker.records().length} recorded process identities` +
-          (reused.length > 0 ? `; left ${reused.length} reused PID(s) untouched` : ''),
-      );
-      return;
-    }
-
-    // Deepest descendants first; the root (depth 0) is last. Re-read each
-    // identity immediately before an individual kill to avoid PID-reuse kills.
-    survivors.sort((left, right) => right.depth - left.depth);
-    for (const record of survivors) {
-      const latestRows = readWindowsProcesses(remainingMs(deadline));
-      const latest = latestRows.find((row) => row.processId === record.processId);
-      if (latest === undefined || !sameIdentity(record, latest)) continue;
-      const result = runTaskkill(record.processId, false, remainingMs(deadline));
-      if (result.error) {
-        fail(`Windows descendant taskkill could not start: ${result.error.message}`);
-      }
-    }
-    await sleep(Math.min(100, remainingMs(deadline)));
-  }
-
-  fail(
-    `Windows cleanup left ${survivors.length} recorded identit${
-      survivors.length === 1 ? 'y' : 'ies'
-    } alive (PIDs ${survivors.map((record) => record.processId).join(', ')}); ` +
-      'no unknown or port-owner process was killed',
-  );
 }
 
 function processGroupExists(pgid) {
@@ -496,6 +356,7 @@ async function main() {
   }
 
   const dataDir = mkdtempSync(join(tmpdir(), 'chatds-verify-dev-'));
+  const notBeforeTicks = windowsTicksFromUnixMs(Date.now() - ROOT_CREATION_WINDOW_SKEW_MS);
   const child = spawn(process.execPath, args, {
     cwd: root,
     env: {
@@ -509,18 +370,32 @@ async function main() {
     detached: process.platform !== 'win32',
     stdio: ['ignore', 'pipe', 'pipe'],
   });
+  const notAfterTicks = windowsTicksFromUnixMs(Date.now() + ROOT_CREATION_WINDOW_SKEW_MS);
   if (child.pid === undefined) {
     rmSync(dataDir, { recursive: true, force: true });
     fail('dev:server child did not receive a PID');
   }
 
   const output = captureOutput(child);
-  const tracker = process.platform === 'win32' ? createWindowsTracker(child.pid) : null;
+  let tracker = null;
   let port = null;
   let failure = null;
   let cleanupVerified = false;
 
   try {
+    if (process.platform === 'win32') {
+      tracker = createWindowsProcessTracker({
+        expectation: createSpawnExpectation({
+          rootPid: child.pid,
+          parentPid: process.pid,
+          execPath: process.execPath,
+          args,
+          notBeforeTicks,
+          notAfterTicks,
+        }),
+        readProcesses: readWindowsProcesses,
+      });
+    }
     tracker?.capture();
     await waitUntil(
       () => {
@@ -541,7 +416,7 @@ async function main() {
       `dev:server did not report listening within 20s ${output.describe()}`,
     );
 
-    // Record the complete direct tree after the server and tsx are running.
+    // Revalidate the established root before recording current descendants.
     tracker?.capture();
     console.log(`verify:dev: direct dev:server listening on ephemeral port ${port}`);
     await assertHealth(port, pkg.version, output.describe);
@@ -552,10 +427,18 @@ async function main() {
   }
 
   try {
-    if (tracker === null) {
-      await cleanupPosix(child);
+    if (process.platform === 'win32') {
+      if (tracker === null) {
+        fail('Windows spawn identity could not be established; no process kill was attempted');
+      }
+      await cleanupWindowsProcessTree({
+        tracker,
+        kill: runTaskkill,
+        timeoutMs: CLEANUP_TIMEOUT_MS,
+        onLog: console.log,
+      });
     } else {
-      await cleanupWindows(tracker, child.pid);
+      await cleanupPosix(child);
     }
     if (port !== null) {
       await assertPortClosed(port);
