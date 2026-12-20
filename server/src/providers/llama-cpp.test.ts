@@ -18,6 +18,31 @@ afterEach(async () => {
   mock = undefined;
 });
 
+function deferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
+
+/** A test deadline, not a sleep: the awaited condition must actually occur. */
+async function withDeadline<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
 function provider(options: { apiKey?: string; timeoutMs?: number } = {}): LlamaCppProvider {
   if (mock === undefined) throw new Error('mock provider is not started');
   return new LlamaCppProvider({
@@ -256,5 +281,156 @@ describe('LlamaCppProvider', () => {
       },
     );
     expect(content).toBe('ok');
+  });
+
+  it('suppresses chunks that arrive after the terminal finish_reason chunk', async () => {
+    mock = await startMockProvider({
+      onStream: (_request, response) => {
+        response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        writeProviderData(response, chatChunk({ content: 'first' }));
+        writeProviderData(response, chatChunk({ content: ' second' }, 'stop'));
+        // Late chunks after the terminal chunk must never alter content.
+        writeProviderData(response, chatChunk({ content: ' LATE' }));
+        writeProviderData(response, chatChunk({ reasoning_content: ' LATE-REASONING' }));
+        writeProviderData(response, '[DONE]');
+        response.end();
+      },
+    });
+    let content = '';
+    let reasoning = '';
+    await provider().streamChat(
+      {
+        requestId: 'late-chunks',
+        model: 'mock-model',
+        messages: [{ role: 'user', content: 'Hello' }],
+        maxOutputTokens: 10,
+      },
+      {
+        onContent: (delta) => {
+          content += delta;
+        },
+        onReasoning: (delta) => {
+          reasoning += delta;
+        },
+      },
+    );
+    expect(content).toBe('first second');
+    expect(reasoning).toBe('');
+  });
+
+  it('resolves a clean finish even when the upstream holds the stream open', async () => {
+    const upstreamClosed = deferred();
+    mock = await startMockProvider({
+      onStream: (_request, response) => {
+        response.on('close', () => upstreamClosed.resolve());
+        response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        writeProviderData(response, chatChunk({ content: 'done' }, 'stop'));
+        // Deliberately never send [DONE] and never end the response.
+      },
+    });
+    let content = '';
+    // A regression to waiting for [DONE]/EOF would hit the 500 ms provider
+    // deadline and reject with PROVIDER_TIMEOUT instead of resolving.
+    await provider({ timeoutMs: 500 }).streamChat(
+      {
+        requestId: 'held-open-after-finish',
+        model: 'mock-model',
+        messages: [{ role: 'user', content: 'Hello' }],
+        maxOutputTokens: 10,
+      },
+      {
+        onContent: (delta) => {
+          content += delta;
+        },
+        onReasoning: () => undefined,
+      },
+    );
+    expect(content).toBe('done');
+    await withDeadline(upstreamClosed.promise, 2_000, 'upstream close after clean finish');
+  });
+
+  it('cancels the upstream reader on malformed chunks while preserving the error category', async () => {
+    const upstreamClosed = deferred();
+    mock = await startMockProvider({
+      onStream: (_request, response) => {
+        response.on('close', () => upstreamClosed.resolve());
+        response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        response.write('data: {not-json}\n\n');
+        // Deliberately hold the response open; only client-side cleanup can
+        // close it.
+      },
+    });
+    const promise = provider({ timeoutMs: 5_000 }).streamChat(
+      {
+        requestId: 'malformed-held-open',
+        model: 'mock-model',
+        messages: [{ role: 'user', content: 'Hello' }],
+        maxOutputTokens: 10,
+      },
+      { onContent: () => undefined, onReasoning: () => undefined },
+    );
+
+    await expect(promise).rejects.toMatchObject({ code: ErrorCode.PROVIDER_ERROR });
+    await withDeadline(upstreamClosed.promise, 2_000, 'upstream close after malformed chunk');
+  });
+
+  it('cancels the upstream reader when a chunk exceeds the size cap', async () => {
+    const upstreamClosed = deferred();
+    mock = await startMockProvider({
+      onStream: (_request, response) => {
+        response.on('close', () => upstreamClosed.resolve());
+        response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        response.write(`data: ${'x'.repeat(1_100_000)}\n\n`);
+        // Deliberately hold the response open.
+      },
+    });
+    const promise = provider({ timeoutMs: 5_000 }).streamChat(
+      {
+        requestId: 'oversized-chunk',
+        model: 'mock-model',
+        messages: [{ role: 'user', content: 'Hello' }],
+        maxOutputTokens: 10,
+      },
+      { onContent: () => undefined, onReasoning: () => undefined },
+    );
+
+    await expect(promise).rejects.toMatchObject({ code: ErrorCode.PROVIDER_ERROR });
+    await withDeadline(upstreamClosed.promise, 2_000, 'upstream close after size-cap exit');
+  });
+
+  it('rejects an oversized /v1/models body without reading it without bound', async () => {
+    mock = await startMockProvider({
+      onModels: (_request, response) => {
+        response.writeHead(200, { 'Content-Type': 'application/json' });
+        response.write('{"data":[{"id":"mock-model","padding":"');
+        response.write('x'.repeat(1_100_000));
+        response.end('"}]}');
+      },
+    });
+
+    await expect(provider().listModels()).rejects.toMatchObject({
+      code: ErrorCode.PROVIDER_ERROR,
+    });
+  });
+
+  it('rejects an endless /v1/models body once the bound is exceeded', async () => {
+    mock = await startMockProvider({
+      onModels: (_request, response) => {
+        response.writeHead(200, { 'Content-Type': 'application/json' });
+        response.write('{"data":[');
+        const pump = setInterval(() => {
+          if (response.writableEnded || response.destroyed) {
+            clearInterval(pump);
+            return;
+          }
+          response.write('x'.repeat(64_000));
+        }, 5);
+        response.on('close', () => clearInterval(pump));
+      },
+    });
+
+    await expect(provider({ timeoutMs: 5_000 }).listModels()).rejects.toMatchObject({
+      code: ErrorCode.PROVIDER_ERROR,
+    });
   });
 });

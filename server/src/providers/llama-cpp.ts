@@ -1,11 +1,12 @@
 import { ErrorCode } from '@shared/errors';
 import { createModelInfo, type ModelInfo } from '@shared/generation';
 
-import type { ProviderSettings } from '../config';
+import { MAX_TIMER_MS, type ProviderSettings } from '../config';
 import { ProviderCancelledError, ProviderError, normalizeProviderError } from './errors';
 import type { Provider, ProviderChatRequest, ProviderStreamCallbacks } from './types';
 
 const MAX_PROVIDER_EVENT_BYTES = 1_000_000;
+const MAX_MODELS_RESPONSE_BYTES = 1_000_000;
 
 export interface LlamaCppProviderOptions {
   baseUrl: string;
@@ -134,8 +135,59 @@ function parseChunkPayload(data: string): ParsedChunk {
 }
 
 /**
+ * Reads an upstream JSON body with a hard byte bound so an oversized or
+ * endless response cannot grow memory without limit. The reader is cancelled
+ * on every exit path that did not consume the body to EOF.
+ */
+async function readBoundedJson(response: Response, maxBytes: number): Promise<unknown> {
+  if (response.body === null) {
+    throw new ProviderError(ErrorCode.PROVIDER_ERROR);
+  }
+  const reader = response.body.getReader();
+  let completed = false;
+  try {
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    while (true) {
+      const result = await reader.read();
+      if (result.done) {
+        completed = true;
+        break;
+      }
+      size += result.value.byteLength;
+      if (size > maxBytes) {
+        throw new ProviderError(ErrorCode.PROVIDER_ERROR);
+      }
+      chunks.push(result.value);
+    }
+    const bytes = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    try {
+      return JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+    } catch {
+      throw new ProviderError(ErrorCode.PROVIDER_ERROR);
+    }
+  } finally {
+    if (!completed) {
+      try {
+        await reader.cancel();
+      } catch {
+        // The upstream may already have closed; cancellation is best-effort.
+      }
+    }
+    reader.releaseLock();
+  }
+}
+
+/**
  * Reads an upstream SSE body without ever exposing its raw events to callers.
- * The callback returns true for [DONE], allowing the reader to stop cleanly.
+ * The callback returns true for a terminal chunk or [DONE], allowing the
+ * reader to stop cleanly. Exceptional exits (malformed JSON/shape/size cap)
+ * cancel the reader so the upstream socket is not left streaming.
  */
 async function consumeProviderSse(
   response: Response,
@@ -191,12 +243,14 @@ async function consumeProviderSse(
     return false;
   };
 
+  let completed = false;
   try {
     while (!stopped) {
       const result = await reader.read();
       if (result.done) {
         buffer += decoder.decode();
         stopped = consumeBuffer(true);
+        completed = true;
         break;
       }
       buffer += decoder.decode(result.value, { stream: true });
@@ -205,13 +259,23 @@ async function consumeProviderSse(
       }
       stopped = consumeBuffer();
     }
-    if (stopped) {
+    if (stopped && !completed) {
       try {
         await reader.cancel();
       } catch {
         // The upstream may already have closed; cancellation is best-effort.
       }
     }
+  } catch (error) {
+    // Exceptional exit (malformed JSON/shape/size cap): close the upstream
+    // reader so the socket is not left streaming in the background, then
+    // preserve the original safe error category.
+    try {
+      await reader.cancel();
+    } catch {
+      // Cancellation is best-effort; the original error wins.
+    }
+    throw error;
   } finally {
     reader.releaseLock();
   }
@@ -253,6 +317,7 @@ export class LlamaCppProvider implements Provider {
     if (
       !Number.isInteger(this.timeoutMs) ||
       this.timeoutMs <= 0 ||
+      this.timeoutMs > MAX_TIMER_MS ||
       !Number.isInteger(this.defaultContextTokens) ||
       this.defaultContextTokens <= 0 ||
       !Number.isInteger(this.maxOutputTokens) ||
@@ -308,12 +373,7 @@ export class LlamaCppProvider implements Provider {
         }
         throw new ProviderError(ErrorCode.PROVIDER_ERROR);
       }
-      let payload: unknown;
-      try {
-        payload = await response.json();
-      } catch {
-        throw new ProviderError(ErrorCode.PROVIDER_ERROR);
-      }
+      const payload = await readBoundedJson(response, MAX_MODELS_RESPONSE_BYTES);
       return parseModelsPayload(payload);
     } catch (error) {
       throw normalizeProviderError(error);
@@ -389,20 +449,28 @@ export class LlamaCppProvider implements Provider {
             terminalSeen = true;
             return true;
           }
-          if (chunk.finishReason !== null) {
-            terminalSeen = true;
-          }
           if (chunk.reasoning.length > 0) {
             callbacks.onReasoning(chunk.reasoning);
           }
           if (chunk.content.length > 0) {
             callbacks.onContent(chunk.content);
           }
+          if (chunk.finishReason !== null) {
+            // The terminal chunk's own delta is delivered above, then reading
+            // stops: late chunks cannot alter content, and a server that
+            // holds the stream open after finishing cannot turn a clean
+            // finish into a timeout waiting for [DONE]/EOF.
+            terminalSeen = true;
+            return true;
+          }
           return false;
         });
       } catch (error) {
         if (timedOut) throw new ProviderError(ErrorCode.PROVIDER_TIMEOUT);
         if (controller.signal.aborted) throw new ProviderCancelledError();
+        // Exceptional exit: tear down the upstream request so its socket
+        // closes, while the original safe error category is preserved below.
+        controller.abort();
         throw normalizeProviderError(error);
       }
       if (!terminalSeen) {
