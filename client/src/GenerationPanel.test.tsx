@@ -316,8 +316,8 @@ describe('GenerationPanel', () => {
     expect(screen.queryByText('stale')).toBeNull();
     expect(MockEventSource.instances).toHaveLength(1);
     expect(MockEventSource.instances[0]?.url).toContain('generation-2');
-    expect((screen.getByRole('button', { name: 'Cancel' }) as HTMLButtonElement).disabled).toBe(
-      false,
+    expect(screen.getByRole('button', { name: 'Cancel' }).getAttribute('aria-disabled')).toBe(
+      'false',
     );
   });
 
@@ -358,8 +358,8 @@ describe('GenerationPanel', () => {
     expect((await screen.findAllByText('Generation failed')).length).toBeGreaterThan(0);
     // A usable state is restored: the composer accepts a new send.
     fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'Next' } });
-    expect((screen.getByRole('button', { name: 'Send' }) as HTMLButtonElement).disabled).toBe(
-      false,
+    expect(screen.getByRole('button', { name: 'Send' }).getAttribute('aria-disabled')).toBe(
+      'false',
     );
   });
 
@@ -579,5 +579,281 @@ describe('GenerationPanel', () => {
     expect(fetchMock.mock.calls.filter(([url]) => url === '/api/generations')).toHaveLength(1);
     expect(composer.value).toBe('draft while streaming');
     expect(document.activeElement).toBe(composer);
+  });
+
+  it('ignores events from a replaced EventSource after a same-id Reconnect', async () => {
+    await renderReady();
+    const first = await startGeneration();
+    act(() => {
+      first.open();
+      first.emit('snapshot', snapshot());
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
+    const second = MockEventSource.instances.at(-1);
+    if (second === undefined || second === first) {
+      throw new Error('Reconnect did not replace the source');
+    }
+    act(() => {
+      second.open();
+      second.emit('snapshot', snapshot());
+    });
+
+    // The old source shares the generation id; its events must be rejected
+    // by instance ownership, not accepted by id match alone.
+    act(() => {
+      first.emit('content', { delta: 'STALE' });
+    });
+    expect(screen.queryByText('STALE')).toBeNull();
+    act(() => {
+      second.emit('content', { delta: 'fresh' });
+    });
+    expect(screen.getByText('fresh')).toBeTruthy();
+  });
+
+  it('fences an in-flight fatal verification when Cancel wins', async () => {
+    await renderReady();
+    const source = await startGeneration();
+    act(() => {
+      source.open();
+      source.emit('snapshot', snapshot());
+    });
+
+    let resolveVerify!: (value: Response) => void;
+    const verifyResponse = new Promise<Response>((resolve) => {
+      resolveVerify = resolve;
+    });
+    let verifySignal: AbortSignal | undefined;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url === '/api/generations/generation-1' && method === 'GET') {
+        verifySignal = init?.signal as AbortSignal;
+        return verifyResponse;
+      }
+      if (url === '/api/generations/generation-1/cancel' && method === 'POST') {
+        return Promise.resolve(
+          jsonResponse(
+            snapshot({
+              state: GenerationState.CANCELLED,
+              terminalStatus: GenerationState.CANCELLED,
+            }),
+          ),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected fetch ${method} ${url}`));
+    });
+
+    act(() => {
+      source.failClosed();
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect((await screen.findAllByText('Cancelled')).length).toBeGreaterThan(0);
+    expect(verifySignal?.aborted).toBe(true);
+
+    // The stale verification resolves with a pre-cancel STREAMING snapshot:
+    // it must not resurrect streaming state over the cancellation.
+    await act(async () => {
+      resolveVerify(jsonResponse(snapshot({ content: 'stale-verification' })));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.queryByText('stale-verification')).toBeNull();
+    expect((await screen.findAllByText('Cancelled')).length).toBeGreaterThan(0);
+  });
+
+  it('fences an in-flight fatal verification when Reconnect starts a new stream', async () => {
+    await renderReady();
+    const source = await startGeneration();
+    act(() => {
+      source.open();
+      source.emit('snapshot', snapshot());
+    });
+
+    let resolveVerify!: (value: Response) => void;
+    const verifyResponse = new Promise<Response>((resolve) => {
+      resolveVerify = resolve;
+    });
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url === '/api/generations/generation-1' && method === 'GET') return verifyResponse;
+      return Promise.reject(new Error(`Unexpected fetch ${method} ${url}`));
+    });
+
+    act(() => {
+      source.failClosed();
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
+    const second = MockEventSource.instances.at(-1);
+    if (second === undefined || second === source) {
+      throw new Error('Reconnect did not replace the source');
+    }
+
+    await act(async () => {
+      resolveVerify(jsonResponse(snapshot({ content: 'stale-verification' })));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.queryByText('stale-verification')).toBeNull();
+  });
+
+  it('shows an explicit unknown status when fatal verification fails non-404', async () => {
+    await renderReady();
+    const source = await startGeneration();
+    act(() => {
+      source.open();
+      source.emit('snapshot', snapshot());
+    });
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/generations/generation-1') {
+        return Promise.reject(new Error('network down'));
+      }
+      return Promise.reject(new Error(`Unexpected fetch ${url}`));
+    });
+
+    await act(async () => {
+      source.failClosed();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      await screen.findByText('Stream closed. Generation status unknown. Use Reconnect to check.'),
+    ).toBeTruthy();
+    expect(screen.queryByText('Generation is streaming.')).toBeNull();
+  });
+
+  it('aborts an in-flight fatal verification on unmount', async () => {
+    const view = render(<GenerationPanel />);
+    expect(await screen.findByRole('option', { name: 'mock-model' })).toBeTruthy();
+    const source = await startGeneration();
+    act(() => {
+      source.open();
+      source.emit('snapshot', snapshot());
+    });
+
+    let verifySignal: AbortSignal | undefined;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/generations/generation-1') {
+        verifySignal = init?.signal as AbortSignal;
+        return new Promise<Response>(() => undefined); // never resolves
+      }
+      return Promise.reject(new Error(`Unexpected fetch ${url}`));
+    });
+    act(() => {
+      source.failClosed();
+    });
+    expect(verifySignal).toBeDefined();
+    view.unmount();
+    expect(verifySignal?.aborted).toBe(true);
+  });
+
+  it('marks a lost-response send unconfirmed and requires informed confirmation to retry', async () => {
+    await renderReady();
+    let failPost = true;
+    const postBodies: string[] = [];
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url === '/api/models') {
+        return Promise.resolve(jsonResponse({ models: [{ id: 'mock-model' }] }));
+      }
+      if (url === '/api/generations' && method === 'POST') {
+        postBodies.push(String(init?.body));
+        if (failPost) {
+          // Lost response: the server may have accepted the generation.
+          return Promise.reject(new Error('connection reset'));
+        }
+        return Promise.resolve(
+          jsonResponse({ generationId: 'generation-2', assistantMessageId: 'assistant-2' }, 202),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected fetch ${method} ${url}`));
+    });
+
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'maybe sent' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText('Send unconfirmed')).toBeTruthy();
+    expect(screen.getAllByText(/may have accepted this message/).length).toBeGreaterThan(0);
+    expect(postBodies).toHaveLength(1);
+
+    // First click only arms the informed confirmation; nothing is resent.
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(
+      await screen.findByRole('button', { name: 'Confirm retry — may duplicate' }),
+    ).toBeTruthy();
+    expect(postBodies).toHaveLength(1);
+    expect((screen.getByLabelText('Message') as HTMLTextAreaElement).value).toBe('');
+
+    // Second click performs the explicit retry: the draft returns to the
+    // composer; still no blind resend.
+    failPost = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm retry — may duplicate' }));
+    expect((screen.getByLabelText('Message') as HTMLTextAreaElement).value).toBe('maybe sent');
+    expect(screen.queryByText('Send unconfirmed')).toBeNull();
+    expect(postBodies).toHaveLength(1);
+  });
+
+  it('treats an invalid 202 response as unconfirmed, not definitely failed', async () => {
+    await renderReady();
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url === '/api/models') {
+        return Promise.resolve(jsonResponse({ models: [{ id: 'mock-model' }] }));
+      }
+      if (url === '/api/generations' && method === 'POST') {
+        return Promise.resolve(jsonResponse({ unexpected: 'not-a-created-dto' }, 202));
+      }
+      return Promise.reject(new Error(`Unexpected fetch ${method} ${url}`));
+    });
+
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'draft' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(await screen.findByText('Send unconfirmed')).toBeTruthy();
+    expect(screen.queryByText('Not sent')).toBeNull();
+  });
+
+  it('uses aria-disabled with action guards instead of disabling focused buttons', async () => {
+    await renderReady();
+    const send = screen.getByRole('button', { name: 'Send' });
+    const cancel = screen.getByRole('button', { name: 'Cancel' });
+    // Nothing to send and nothing running: aria-disabled, activation guarded.
+    expect(send.getAttribute('aria-disabled')).toBe('true');
+    expect(cancel.getAttribute('aria-disabled')).toBe('true');
+    fireEvent.click(send);
+    expect(fetchMock.mock.calls.filter(([url]) => url === '/api/generations')).toHaveLength(0);
+
+    const composer = screen.getByLabelText('Message');
+    fireEvent.change(composer, { target: { value: 'hello' } });
+    expect(send.getAttribute('aria-disabled')).toBe('false');
+    send.focus();
+    fireEvent.click(send);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/generations',
+      expect.objectContaining({ method: 'POST' }),
+    );
+    // Running now: Send is aria-disabled but focus is not dropped.
+    expect(send.getAttribute('aria-disabled')).toBe('true');
+    expect(document.activeElement).toBe(send);
+    expect(cancel.getAttribute('aria-disabled')).toBe('false');
   });
 });

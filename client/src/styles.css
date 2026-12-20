@@ -294,10 +294,14 @@ textarea {
 }
 
 .button:disabled,
+.button[aria-disabled='true'],
 select:disabled,
 textarea:disabled {
   cursor: not-allowed;
   opacity: 0.55;
+}
+.button[aria-disabled='true']:hover {
+  background: transparent;
 }
 
 @media (max-width: 520px) {

@@ -37,8 +37,14 @@ interface ChatMessage {
   content: string;
   reasoning: string;
   state?: GenerationStateValue;
-  /** Set when the send POST failed: unconfirmed, excluded from history. */
-  failed?: boolean;
+  /**
+   * Send outcome for user messages. 'failed' = the server definitively
+   * rejected the send (HTTP error status). 'unconfirmed' = the outcome is
+   * unknown (lost/invalid response); the server may have accepted it, so
+   * retry requires an explicit informed confirmation. Both are excluded
+   * from later request history.
+   */
+  sendState?: 'failed' | 'unconfirmed';
 }
 
 type ModelsState =
@@ -139,6 +145,8 @@ export default function GenerationPanel() {
   const [restoreFailed, setRestoreFailed] = useState(false);
   const [modelsAttempt, setModelsAttempt] = useState(0);
   const [restoreAttempt, setRestoreAttempt] = useState(0);
+  /** Message id whose unconfirmed retry is armed for explicit confirmation. */
+  const [confirmRetryId, setConfirmRetryId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const messagesRef = useRef<ChatMessage[]>([]);
@@ -147,6 +155,7 @@ export default function GenerationPanel() {
   const eventSourceRef = useRef<EventSource | null>(null);
   const startControllerRef = useRef<AbortController | null>(null);
   const restoreControllerRef = useRef<AbortController | null>(null);
+  const fatalControllerRef = useRef<AbortController | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   /** Synchronous re-entry guard; state alone updates too late for rapid Enter. */
   const startingRef = useRef(false);
@@ -156,6 +165,12 @@ export default function GenerationPanel() {
    * never overwrite newer client state.
    */
   const operationRef = useRef(0);
+  /**
+   * Stream-operation epoch. Every connect/cancel/unmount increments it and
+   * aborts any in-flight fatal-verification GET, so an older verification can
+   * never overwrite newer snapshots (e.g. resurrect STREAMING after CANCELLED).
+   */
+  const streamOperationRef = useRef(0);
 
   const replaceMessages = useCallback((update: (current: ChatMessage[]) => ChatMessage[]) => {
     const next = update(messagesRef.current);
@@ -201,16 +216,27 @@ export default function GenerationPanel() {
   /**
    * A permanently closed stream (EventSource CLOSED, e.g. the server answered
    * 404 for an evicted/missing generation) is fatal, not transient: verify
-   * the record before choosing state. Missing records are forgotten and the
+   * the record before choosing state. The verification GET carries its own
+   * abort controller and is fenced by both epochs, so Reconnect, Cancel,
+   * submit, or unmount invalidate it mid-flight and a stale verification can
+   * never overwrite newer snapshots. Missing records are forgotten and the
    * panel returns to a usable state instead of reconnecting forever.
    */
   const handleFatalStreamClosure = useCallback(
     (id: string) => {
       const epoch = operationRef.current;
+      const streamEpoch = streamOperationRef.current;
+      const controller = new AbortController();
+      fatalControllerRef.current?.abort();
+      fatalControllerRef.current = controller;
+      const owned = () =>
+        operationRef.current === epoch &&
+        streamOperationRef.current === streamEpoch &&
+        activeIdRef.current === id;
       void (async () => {
         try {
-          const fresh = await fetchGeneration(id);
-          if (operationRef.current !== epoch || activeIdRef.current !== id) return;
+          const fresh = await fetchGeneration(id, controller.signal);
+          if (!owned()) return;
           applySnapshot(fresh);
           if (isTerminalGenerationState(fresh.state)) {
             setConnection('closed');
@@ -221,7 +247,7 @@ export default function GenerationPanel() {
           setConnection('closed');
           setError('The generation stream closed unexpectedly. Use Reconnect to keep watching it.');
         } catch (requestError: unknown) {
-          if (operationRef.current !== epoch || activeIdRef.current !== id) return;
+          if (!owned()) return;
           if (isAbortError(requestError)) return;
           if (requestError instanceof GenerationHttpError && requestError.status === 404) {
             forgetGenerationId();
@@ -237,8 +263,14 @@ export default function GenerationPanel() {
             setError('This generation is no longer available. You can send a new message.');
             return;
           }
+          // Non-404 verification failure: the generation's current status is
+          // unknown; the status line says so explicitly (see statusText).
           setConnection('closed');
           setError(safeErrorMessage(requestError));
+        } finally {
+          if (fatalControllerRef.current === controller) {
+            fatalControllerRef.current = null;
+          }
         }
       })();
     },
@@ -247,6 +279,11 @@ export default function GenerationPanel() {
 
   const connect = useCallback(
     (id: string) => {
+      // A new stream operation owns observation now: fence and abort any
+      // in-flight fatal verification so it cannot overwrite newer state.
+      streamOperationRef.current += 1;
+      fatalControllerRef.current?.abort();
+      fatalControllerRef.current = null;
       eventSourceRef.current?.close();
       eventSourceRef.current = null;
       if (typeof EventSource === 'undefined') {
@@ -266,7 +303,10 @@ export default function GenerationPanel() {
         return;
       }
       eventSourceRef.current = source;
-      const isCurrent = () => activeIdRef.current === id;
+      // Ownership requires BOTH the generation id and this exact EventSource
+      // instance: after a same-id Reconnect, the old source's events are
+      // stale even though the id matches.
+      const isCurrent = () => activeIdRef.current === id && eventSourceRef.current === source;
       const closeSource = () => {
         source.close();
         if (eventSourceRef.current === source) eventSourceRef.current = null;
@@ -423,7 +463,12 @@ export default function GenerationPanel() {
 
   useEffect(() => {
     return () => {
+      // Unmount fences every in-flight operation and aborts their requests.
+      operationRef.current += 1;
+      streamOperationRef.current += 1;
       startControllerRef.current?.abort();
+      fatalControllerRef.current?.abort();
+      fatalControllerRef.current = null;
       eventSourceRef.current?.close();
       eventSourceRef.current = null;
     };
@@ -440,6 +485,7 @@ export default function GenerationPanel() {
     if (
       content.length === 0 ||
       model.length === 0 ||
+      modelsState.kind !== 'ready' ||
       startingRef.current ||
       running ||
       cancelling
@@ -447,14 +493,17 @@ export default function GenerationPanel() {
       return;
     }
     // A new send owns the panel now: invalidate and abort any in-flight
-    // restore so a late restore can never overwrite this generation, close
-    // its stream, or retarget Cancel.
+    // restore or fatal verification so a late response can never overwrite
+    // this generation, close its stream, or retarget Cancel.
     operationRef.current += 1;
     const epoch = operationRef.current;
     restoreControllerRef.current?.abort();
     restoreControllerRef.current = null;
+    fatalControllerRef.current?.abort();
+    fatalControllerRef.current = null;
     setRestoring(false);
     setRestoreFailed(false);
+    setConfirmRetryId(null);
 
     const userMessage: ChatMessage = {
       id: `user-${++localMessageCounter}`,
@@ -463,7 +512,7 @@ export default function GenerationPanel() {
       reasoning: '',
     };
     const requestMessages = [...messagesRef.current, userMessage]
-      .filter((message) => message.failed !== true)
+      .filter((message) => message.sendState === undefined)
       .filter((message) => message.role !== 'assistant' || message.content.length > 0)
       .map((message) => ({ role: message.role, content: message.content }));
     replaceMessages((current) => [...current, userMessage]);
@@ -493,15 +542,22 @@ export default function GenerationPanel() {
     } catch (requestError: unknown) {
       if (operationRef.current !== epoch) return;
       if (!isAbortError(requestError)) {
-        // Failed sends stay visible but unconfirmed: excluded from later
-        // history and requiring explicit retry, so a poison-pill draft is
-        // never auto-resent.
+        // Distinguish a definite rejection (the server answered with an error
+        // status) from an unknown outcome (the response was lost or invalid,
+        // so the server may have accepted the generation). Both stay visible
+        // and excluded from later history; only definite rejections get a
+        // one-click retry — unconfirmed sends require informed confirmation.
+        const sendState = requestError instanceof GenerationHttpError ? 'failed' : 'unconfirmed';
         replaceMessages((current) =>
           current.map((message) =>
-            message.id === userMessage.id ? { ...message, failed: true } : message,
+            message.id === userMessage.id ? { ...message, sendState } : message,
           ),
         );
-        setError(safeErrorMessage(requestError));
+        setError(
+          sendState === 'failed'
+            ? safeErrorMessage(requestError)
+            : 'Send unconfirmed: the response was lost or invalid, so the server may have accepted this message. Retrying may duplicate it.',
+        );
       }
     } finally {
       if (startControllerRef.current === controller) {
@@ -512,9 +568,18 @@ export default function GenerationPanel() {
     }
   };
 
-  /** Explicit retry for a failed send: the draft returns to the composer. */
+  /**
+   * Explicit retry for a failed send: the draft returns to the composer.
+   * 'unconfirmed' sends (outcome unknown, possible server-side acceptance)
+   * require a second confirming click so retry is never blind.
+   */
   const retryFailedMessage = (message: ChatMessage) => {
     if (composer.length > 0 || starting || running || cancelling) return;
+    if (message.sendState === 'unconfirmed' && confirmRetryId !== message.id) {
+      setConfirmRetryId(message.id);
+      return;
+    }
+    setConfirmRetryId(null);
     replaceMessages((current) => current.filter((item) => item.id !== message.id));
     setComposer(message.content);
     setError(null);
@@ -536,6 +601,11 @@ export default function GenerationPanel() {
   const handleCancel = async () => {
     const id = activeIdRef.current;
     if (id === null || !running || cancelling) return;
+    // Cancel is a newer stream operation: fence and abort any in-flight
+    // fatal verification so it cannot resurrect a pre-cancel snapshot.
+    streamOperationRef.current += 1;
+    fatalControllerRef.current?.abort();
+    fatalControllerRef.current = null;
     setCancelling(true);
     setError(null);
     try {
@@ -562,6 +632,11 @@ export default function GenerationPanel() {
     if (isTerminalGenerationState(snapshot.state)) return terminalLabel(snapshot.state);
     if (connection === 'reconnecting') return 'Connection lost. Reconnecting…';
     if (connection === 'connecting') return 'Connecting to generation…';
+    // A permanently closed stream over a non-terminal snapshot means the
+    // current status is unknown — never claim "streaming".
+    if (connection === 'closed') {
+      return 'Stream closed. Generation status unknown. Use Reconnect to check.';
+    }
     if (snapshot.state === GenerationState.PENDING) return 'Generation is pending.';
     return 'Generation is streaming.';
   })();
@@ -633,16 +708,23 @@ export default function GenerationPanel() {
           message.role === 'user' ? (
             <article key={message.id} className="user-message">
               <p>{message.content}</p>
-              {message.failed === true && (
+              {message.sendState !== undefined && (
                 <>
-                  <p className="meta message-status">Not sent</p>
+                  <p className="meta message-status">
+                    {message.sendState === 'failed' ? 'Not sent' : 'Send unconfirmed'}
+                  </p>
+                  {message.sendState === 'unconfirmed' && (
+                    <p className="meta">The server may have accepted this message.</p>
+                  )}
                   <button
                     type="button"
                     className="button"
                     disabled={composer.length > 0 || starting || running || cancelling}
                     onClick={() => retryFailedMessage(message)}
                   >
-                    Retry
+                    {message.sendState === 'unconfirmed' && confirmRetryId === message.id
+                      ? 'Confirm retry — may duplicate'
+                      : 'Retry'}
                   </button>
                 </>
               )}
@@ -683,10 +765,12 @@ export default function GenerationPanel() {
              disabling the focused textarea and dropping focus. */
         />
         <div className="composer-actions">
+          {/* aria-disabled (not disabled) keeps the focused button focusable;
+              the action guards in submit()/handleCancel() enforce the state. */}
           <button
             type="submit"
             className="button primary-button"
-            disabled={
+            aria-disabled={
               composer.trim().length === 0 || modelUnavailable || starting || running || cancelling
             }
           >
@@ -695,18 +779,19 @@ export default function GenerationPanel() {
           <button
             type="button"
             className="button"
+            aria-disabled={!running || cancelling}
             onClick={() => void handleCancel()}
-            disabled={!running || cancelling}
           >
             Cancel
           </button>
           <button
             type="button"
             className="button"
+            aria-disabled={activeId === null || starting}
             onClick={() => {
-              if (activeIdRef.current !== null) connect(activeIdRef.current);
+              if (activeIdRef.current === null || startingRef.current) return;
+              connect(activeIdRef.current);
             }}
-            disabled={activeId === null || starting}
           >
             Reconnect
           </button>
