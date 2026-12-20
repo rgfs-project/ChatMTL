@@ -11,7 +11,7 @@ import { ErrorCode } from '@shared/errors';
 import { AuthService } from '../auth/auth-service';
 import { AuthRateLimiter } from '../auth/rate-limiter';
 import { SessionStore } from '../auth/session-store';
-import { UserRegistry } from '../auth/user-registry';
+import { isPromotion, UserRegistry } from '../auth/user-registry';
 import { createErrorHandler } from '../middleware/error-handler';
 import { notFoundHandler } from '../middleware/not-found';
 import { createNullLogger } from '../logger';
@@ -59,7 +59,7 @@ async function fixture(
     passwordHasher: new FastPasswordHasher(),
   });
   users.setPrivilegeChangeHandler(async (change) => {
-    await sessions.revokeAllUser(change.current.id);
+    if (!isPromotion(change)) await sessions.revokeAllUser(change.current.id);
   });
   const auth = new AuthService({
     users,
@@ -243,17 +243,29 @@ describe('authentication routes', () => {
     expect(protectedResponse.body.error.code).toBe(ErrorCode.UNAUTHENTICATED);
   });
 
-  it('INV-17: role change revokes immediately and the next login has the fresh role', async () => {
+  it('INV-17: promotion rotates the session token and preserves CSRF and the fresh role', async () => {
     const ctx = await fixture();
     const user = await createUser(ctx);
     const agent = supertest.agent(ctx.app);
-    await login(agent).expect(200);
+    const loggedIn = await login(agent).expect(200);
+    const originalCookie = sessionCookie(loggedIn);
+    const originalCsrf = loggedIn.body.csrfToken;
     await ctx.users.setRole(user.id, 'admin');
-    await agent.get('/api/protected').expect(401);
-    expect((await agent.get('/api/auth/session').expect(200)).body.state).toBe('unauthenticated');
-    const promoted = await login(agent).expect(200);
+
+    const promoted = await agent.get('/api/protected').expect(200);
     expect(promoted.body.user.role).toBe('admin');
-    expect((await agent.get('/api/protected').expect(200)).body.user.role).toBe('admin');
+    expect(sessionCookie(promoted)).not.toBe(originalCookie);
+    await agent.post('/api/protected').set('X-CSRF-Token', originalCsrf).send({}).expect(204);
+
+    const old = await supertest(ctx.app)
+      .get('/api/auth/session')
+      .set('Cookie', originalCookie)
+      .expect(200);
+    expect(old.body.state).toBe('unauthenticated');
+    const current = await agent.get('/api/auth/session').expect(200);
+    expect(current.body.state).toBe('authenticated');
+    expect(current.body.user.role).toBe('admin');
+    expect(current.body.csrfToken).toBe(originalCsrf);
   });
 
   it('INV-17: demotion revokes every session immediately', async () => {

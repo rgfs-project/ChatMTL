@@ -1,6 +1,6 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 
-import type { Request, RequestHandler } from 'express';
+import type { Request, RequestHandler, Response } from 'express';
 
 import {
   createAuthenticatedSession,
@@ -55,17 +55,28 @@ export class AuthService implements AuthMiddleware {
     this.rateLimiter.close();
   }
 
-  private async authenticateRequest(req: Request): Promise<RequestAuth | null> {
+  private async authenticateRequest(req: Request, res: Response): Promise<RequestAuth | null> {
     const token = readSessionCookie(req);
     if (token === null) return null;
     const authenticated = await this.sessions.authenticate(token);
     if (authenticated === null) return null;
     const user = await this.users.getPublicById(authenticated.record.userId);
-    if (
-      user === null ||
-      user.status !== 'active' ||
-      user.updatedAt !== authenticated.record.userUpdatedAt
-    ) {
+    if (user === null || user.status !== 'active') {
+      await this.sessions.revokeByHash(authenticated.tokenHash);
+      return null;
+    }
+    if (user.updatedAt !== authenticated.record.userUpdatedAt) {
+      if (authenticated.record.userRole === 'user' && user.role === 'admin') {
+        const rotated = await this.sessions.rotate(token, user);
+        if (rotated !== null) {
+          setSessionCookie(res, rotated.token, this.secureCookie);
+          return {
+            user,
+            tokenHash: digest(rotated.token).toString('hex'),
+            csrfToken: rotated.csrfToken,
+          };
+        }
+      }
       await this.sessions.revokeByHash(authenticated.tokenHash);
       return null;
     }
@@ -78,7 +89,7 @@ export class AuthService implements AuthMiddleware {
 
   readonly requireAuth: RequestHandler = async (req, res, next) => {
     try {
-      const auth = await this.authenticateRequest(req);
+      const auth = await this.authenticateRequest(req, res);
       if (auth === null) {
         clearSessionCookie(res, this.secureCookie);
         next(AppError.unauthenticated());
@@ -140,7 +151,7 @@ export class AuthService implements AuthMiddleware {
 
   readonly sessionStatus: RequestHandler = async (req, res, next) => {
     try {
-      const auth = await this.authenticateRequest(req);
+      const auth = await this.authenticateRequest(req, res);
       if (auth === null) {
         clearSessionCookie(res, this.secureCookie);
         res.status(200).json(createUnauthenticatedSession(this.registrationMode));

@@ -75,6 +75,7 @@ describe('server-side session storage', () => {
     expect(JSON.parse(raw)).toMatchObject({
       version: 1,
       userId: FIRST.id,
+      userRole: FIRST.role,
       userUpdatedAt: FIRST.updatedAt,
     });
 
@@ -133,6 +134,41 @@ describe('server-side session storage', () => {
     await store.revokeAllUser(FIRST.id);
     expect(await store.authenticate(firstOther.token)).toBeNull();
     expect(await store.authenticate(second.token)).not.toBeNull();
+  });
+
+  it('INV-17: promotion rotation replaces the token but preserves CSRF and absolute expiry', async () => {
+    const { store, setNow } = await fixture();
+    const created = await store.create(FIRST);
+    const promoted: PublicUser = {
+      ...FIRST,
+      role: 'admin',
+      updatedAt: '2026-01-02T00:00:00.000Z',
+    };
+    setNow(1_400);
+    const rotated = await store.rotate(created.token, promoted);
+    expect(rotated).not.toBeNull();
+    expect(rotated?.token).not.toBe(created.token);
+    expect(rotated?.csrfToken).toBe(created.csrfToken);
+    expect(rotated?.record.absoluteExpiresAt).toBe(created.record.absoluteExpiresAt);
+    expect(rotated?.record.userRole).toBe('admin');
+    expect(rotated?.record.userUpdatedAt).toBe(promoted.updatedAt);
+    expect(await store.authenticate(created.token)).toBeNull();
+    const current = await store.authenticate(rotated?.token ?? '');
+    expect(current?.record.csrfToken).toBe(created.csrfToken);
+    expect(current?.record.userRole).toBe('admin');
+  });
+
+  it('INV-17: rotation refuses a non-promotion role change and removes the stale token', async () => {
+    const { store } = await fixture();
+    const admin: PublicUser = { ...FIRST, role: 'admin' };
+    const created = await store.create(admin);
+    const demoted: PublicUser = {
+      ...admin,
+      role: 'user',
+      updatedAt: '2026-01-02T00:00:00.000Z',
+    };
+    expect(await store.rotate(created.token, demoted)).toBeNull();
+    expect(await store.authenticate(created.token)).toBeNull();
   });
 
   it('INV-17: periodic cleanup removes expired and malformed disposable records', async () => {

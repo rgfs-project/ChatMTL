@@ -22,6 +22,7 @@ const SHA256 = /^[0-9a-f]{64}$/;
 const sessionRecordSchema = z.strictObject({
   version: z.literal(1),
   userId: z.string().refine(isCanonicalUuid),
+  userRole: z.enum(['user', 'admin']),
   userUpdatedAt: z.string().refine(isValidTimestamp),
   csrfToken: z.string().regex(TOKEN),
   createdAt: z.number().int().nonnegative().safe(),
@@ -177,6 +178,7 @@ export class SessionStore {
     const record: SessionRecord = {
       version: 1,
       userId: user.id,
+      userRole: user.role,
       userUpdatedAt: user.updatedAt,
       csrfToken,
       createdAt: now,
@@ -187,6 +189,54 @@ export class SessionStore {
       await this.writeRecord(tokenHash, record);
     });
     return { token, csrfToken, record };
+  }
+
+  /**
+   * Rotate a promoted user's session token without changing its CSRF secret or
+   * absolute expiry. The old token is removed before the replacement is returned.
+   */
+  async rotate(token: string, user: PublicUser): Promise<CreatedSession | null> {
+    await this.initialize();
+    if (!TOKEN.test(token)) return null;
+    if (user.status !== 'active') throw AppError.unauthenticated();
+    const oldHash = hashToken(token);
+    const replacement = randomBytes(32).toString('base64url');
+    const newHash = hashToken(replacement);
+    if (newHash === oldHash) throw new Error('Session token rotation collision');
+    const now = this.now();
+    validNow(now);
+    const firstHash = oldHash < newHash ? oldHash : newHash;
+    const secondHash = oldHash < newHash ? newHash : oldHash;
+    return SessionStore.sessionLocks.runExclusive(this.lockKey(firstHash), () =>
+      SessionStore.sessionLocks.runExclusive(this.lockKey(secondHash), async () => {
+        const record = await this.readRecord(oldHash);
+        if (record === null) return null;
+        if (
+          record === 'invalid' ||
+          this.expired(record, now) ||
+          record.userId !== user.id ||
+          record.userRole !== 'user' ||
+          user.role !== 'admin'
+        ) {
+          await removeFile(this.paths, this.paths.sessionPath(oldHash));
+          return null;
+        }
+        const rotated: SessionRecord = {
+          ...record,
+          userRole: user.role,
+          userUpdatedAt: user.updatedAt,
+          lastSeenAt: now,
+        };
+        await this.writeRecord(newHash, rotated);
+        try {
+          await removeFile(this.paths, this.paths.sessionPath(oldHash));
+        } catch (error) {
+          await removeFile(this.paths, this.paths.sessionPath(newHash)).catch(() => undefined);
+          throw error;
+        }
+        return { token: replacement, csrfToken: record.csrfToken, record: rotated };
+      }),
+    );
   }
 
   /** Validates expiry and slides only the idle timestamp, never absolute expiry. */

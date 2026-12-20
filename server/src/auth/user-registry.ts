@@ -77,6 +77,17 @@ export interface UserChange {
   current: PublicUser;
 }
 
+/** Promotion rotates the presented session on its next request; other changes revoke. */
+export function isPromotion(change: UserChange): boolean {
+  return (
+    change.kind === 'role' &&
+    change.previous.status === 'active' &&
+    change.current.status === 'active' &&
+    change.previous.role === 'user' &&
+    change.current.role === 'admin'
+  );
+}
+
 export interface UserRegistryOptions {
   paths: DataPaths;
   logger?: Logger;

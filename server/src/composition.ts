@@ -2,7 +2,7 @@ import type { Express } from 'express';
 
 import { AuthService } from './auth/auth-service';
 import { SessionStore } from './auth/session-store';
-import { UserRegistry } from './auth/user-registry';
+import { isPromotion, UserRegistry } from './auth/user-registry';
 import { createApp } from './app';
 import { MultiUserConversationService } from './conversations/multiuser-conversation-service';
 import {
@@ -58,7 +58,7 @@ export function createCompositionRoot(config: AppConfig, logger: Logger): Compos
     cap: generationSettings.cap,
   });
   users.setPrivilegeChangeHandler(async (change) => {
-    await sessions.revokeAllUser(change.current.id);
+    if (!isPromotion(change)) await sessions.revokeAllUser(change.current.id);
     if (change.current.status === 'disabled') await manager.cancelUser(change.current.id);
   });
   const auth = new AuthService({
