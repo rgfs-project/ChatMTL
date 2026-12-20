@@ -1,6 +1,15 @@
 import { createApp } from './app';
-import { type AppConfig, loadConfig, loadDotEnvFile } from './config';
+import {
+  PROVIDER_DEFAULTS,
+  type AppConfig,
+  loadConfig,
+  loadDotEnvFile,
+  resolveGenerationSettings,
+  resolveProviderSettings,
+} from './config';
+import { GenerationManager } from './generations/generation-manager';
 import { createLogger } from './logger';
+import { LlamaCppProvider } from './providers/llama-cpp';
 import { createShutdownHandler } from './shutdown';
 
 /**
@@ -19,7 +28,23 @@ function main(): void {
   }
 
   const logger = createLogger({ level: config.LOG_LEVEL });
-  const app = createApp(logger);
+  const providerSettings = resolveProviderSettings(config);
+  const generationSettings = resolveGenerationSettings(config);
+  const provider = providerSettings === null ? null : new LlamaCppProvider(providerSettings);
+  const manager = new GenerationManager({
+    provider,
+    logger,
+    timeoutMs: providerSettings?.timeoutMs ?? PROVIDER_DEFAULTS.timeoutMs,
+    maxOutputTokens: providerSettings?.maxOutputTokens ?? PROVIDER_DEFAULTS.maxOutputTokens,
+    defaultContextTokens:
+      providerSettings?.defaultContextTokens ?? PROVIDER_DEFAULTS.defaultContextTokens,
+    retentionMs: generationSettings.retentionMs,
+    cap: generationSettings.cap,
+  });
+  const app = createApp(logger, {
+    generationManager: manager,
+    heartbeatMs: generationSettings.heartbeatMs,
+  });
 
   // Loopback only: ChatDS is a local-first, single-process application.
   const server = app.listen(config.PORT, '127.0.0.1', () => {
@@ -34,8 +59,14 @@ function main(): void {
   });
 
   const shutdown = createShutdownHandler({ server, logger });
-  process.on('SIGINT', () => shutdown('SIGINT'));
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  const handleSignal = (signal: string) => {
+    // Closing observation streams is not cancellation; explicit manager close
+    // is only for process shutdown, never for an SSE disconnect.
+    manager.close();
+    shutdown(signal);
+  };
+  process.on('SIGINT', () => handleSignal('SIGINT'));
+  process.on('SIGTERM', () => handleSignal('SIGTERM'));
 }
 
 main();
