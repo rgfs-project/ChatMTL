@@ -35,13 +35,17 @@ function deferred(): Deferred {
 
 type EventRecord = Extract<SseRecord, { kind: 'event' }>;
 
-async function readTerminal(reader: SseReader): Promise<EventRecord[]> {
+/**
+ * Reads through EOF so duplicate-terminal counting covers the whole stream.
+ * The server ends the SSE response after the terminal event, so EOF always
+ * follows; an assertion failure here means the stream never terminated.
+ */
+async function readToEof(reader: SseReader): Promise<EventRecord[]> {
   const events: EventRecord[] = [];
   while (true) {
     const event = await reader.nextEvent();
-    assert.ok(event !== null, 'SSE closed before a terminal event');
+    if (event === null) return events;
     events.push(event);
-    if (event.event === 'terminal') return events;
   }
 }
 
@@ -76,12 +80,18 @@ async function getSnapshot(baseUrl: string, id: string): Promise<GenerationSnaps
 
 async function main(): Promise<void> {
   const gate = deferred();
+  // Deterministic gates: provider chunks are held until the corresponding
+  // initial SSE snapshot has actually been observed by the reader, so event
+  // order assertions never depend on timing.
+  const initialSnapshotSeen = deferred();
+  const cancelSnapshotSeen = deferred();
   const cancelGate = deferred();
   const onStream: MockStreamHandler = async (request, response) => {
     const body = request.body as { messages?: Array<{ content?: unknown }> };
     const prompt = body.messages?.[0]?.content;
     response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
     if (prompt === 'cancel') {
+      await cancelSnapshotSeen.promise;
       writeProviderData(response, chatChunk({ content: 'partial' }));
       await cancelGate.promise;
       writeProviderData(response, chatChunk({ content: ' late' }));
@@ -90,6 +100,7 @@ async function main(): Promise<void> {
       response.end();
       return;
     }
+    await initialSnapshotSeen.promise;
     writeProviderData(response, chatChunk({ reasoning_content: 'verified reasoning ' }));
     writeProviderData(response, chatChunk({ content: 'Hello' }));
     await gate.promise;
@@ -155,7 +166,12 @@ async function main(): Promise<void> {
     assert.equal(first.response.headers.get('cache-control'), 'no-cache');
     assert.equal(first.response.headers.get('x-accel-buffering'), 'no');
     assert.equal(first.response.headers.get('content-encoding'), null);
-    assert.equal((await first.nextEvent())?.event, 'snapshot');
+    const firstSnapshot = await first.nextEvent();
+    assert.equal(firstSnapshot?.event, 'snapshot');
+    assert.equal(eventData(firstSnapshot!).content, '');
+    // Only now release the provider's initial chunks: the snapshot was
+    // observed first, so the event order below is deterministic.
+    initialSnapshotSeen.resolve();
     assert.equal((await first.nextEvent())?.event, 'reasoning');
     assert.equal((await first.nextEvent())?.event, 'content');
     assert.deepEqual(await first.next(), { kind: 'comment', text: 'ping' });
@@ -165,8 +181,12 @@ async function main(): Promise<void> {
     gate.resolve();
     const reconnected = await openSse(`${baseUrl}/api/generations/${created.generationId}/stream`);
     readers.push(reconnected);
-    const reconnectedEvents = await readTerminal(reconnected);
+    const reconnectedEvents = await readToEof(reconnected);
     assert.equal(reconnectedEvents[0]?.event, 'snapshot');
+    assert.equal(
+      reconnectedEvents.filter((event) => event.event === 'terminal').length,
+      1,
+    );
     assert.equal(eventData(reconnectedEvents.at(-1)!).state, GenerationState.COMPLETED);
     const completed = await getSnapshot(baseUrl, created.generationId);
     assert.equal(completed.content, 'Hello world');
@@ -181,8 +201,14 @@ async function main(): Promise<void> {
     const cancelFirst = await cancelStream.nextEvent();
     assert.equal(cancelFirst?.event, 'snapshot');
     assert.ok(cancelFirst !== null && cancelFirst.kind === 'event');
-    const cancelSnapshot = eventData(cancelFirst);
-    assert.ok(cancelSnapshot.content === '' || cancelSnapshot.content === 'partial');
+    assert.equal(eventData(cancelFirst).content, '');
+    // Release the provider's first chunk only after the snapshot was seen,
+    // then wait for the partial content before cancelling.
+    cancelSnapshotSeen.resolve();
+    const partialEvent = await cancelStream.nextEvent();
+    assert.equal(partialEvent?.event, 'content');
+    assert.ok(partialEvent !== null && partialEvent.kind === 'event');
+    assert.equal((JSON.parse(partialEvent.data) as { delta: string }).delta, 'partial');
     const cancelResponse = await fetch(
       `${baseUrl}/api/generations/${cancelling.generationId}/cancel`,
       {
@@ -196,7 +222,7 @@ async function main(): Promise<void> {
     assert.ok(isGenerationSnapshot(cancelBody));
     assert.equal(cancelBody.state, GenerationState.CANCELLED);
     cancelGate.resolve();
-    const cancelEvents = await readTerminal(cancelStream);
+    const cancelEvents = await readToEof(cancelStream);
     assert.equal(cancelEvents.filter((event) => event.event === 'terminal').length, 1);
     const cancelled = await getSnapshot(baseUrl, cancelling.generationId);
     assert.equal(cancelled.state, GenerationState.CANCELLED);

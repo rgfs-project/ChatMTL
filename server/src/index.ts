@@ -1,15 +1,6 @@
-import { createApp } from './app';
-import {
-  PROVIDER_DEFAULTS,
-  type AppConfig,
-  loadConfig,
-  loadDotEnvFile,
-  resolveGenerationSettings,
-  resolveProviderSettings,
-} from './config';
-import { GenerationManager } from './generations/generation-manager';
+import { createCompositionRoot } from './composition';
+import { type AppConfig, loadConfig, loadDotEnvFile } from './config';
 import { createLogger } from './logger';
-import { LlamaCppProvider } from './providers/llama-cpp';
 import { createShutdownHandler } from './shutdown';
 
 /**
@@ -28,23 +19,7 @@ function main(): void {
   }
 
   const logger = createLogger({ level: config.LOG_LEVEL });
-  const providerSettings = resolveProviderSettings(config);
-  const generationSettings = resolveGenerationSettings(config);
-  const provider = providerSettings === null ? null : new LlamaCppProvider(providerSettings);
-  const manager = new GenerationManager({
-    provider,
-    logger,
-    timeoutMs: providerSettings?.timeoutMs ?? PROVIDER_DEFAULTS.timeoutMs,
-    maxOutputTokens: providerSettings?.maxOutputTokens ?? PROVIDER_DEFAULTS.maxOutputTokens,
-    defaultContextTokens:
-      providerSettings?.defaultContextTokens ?? PROVIDER_DEFAULTS.defaultContextTokens,
-    retentionMs: generationSettings.retentionMs,
-    cap: generationSettings.cap,
-  });
-  const app = createApp(logger, {
-    generationManager: manager,
-    heartbeatMs: generationSettings.heartbeatMs,
-  });
+  const { app, manager } = createCompositionRoot(config, logger);
 
   // Loopback only: ChatDS is a local-first, single-process application.
   const server = app.listen(config.PORT, '127.0.0.1', () => {

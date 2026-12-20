@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ErrorCode } from '@shared/errors';
 import { GenerationState, type GenerationSseEvent, type ModelInfo } from '@shared/generation';
@@ -275,6 +275,27 @@ describe('GenerationManager', () => {
     expect(() => manager.getSnapshot(created.generationId)).toThrow(
       expect.objectContaining({ code: ErrorCode.GENERATION_NOT_FOUND }),
     );
+  });
+
+  it('evicts a terminal record when its retention timer fires (fake timers)', async () => {
+    vi.useFakeTimers();
+    try {
+      const provider = new ControlledProvider();
+      const manager = makeManager(provider, { retentionMs: 1_000 });
+      const { created, stream } = await startControlled(provider, manager);
+      const observed = terminalObserver(manager, created.generationId);
+      stream.completion.resolve();
+      await observed.terminal;
+
+      vi.advanceTimersByTime(999);
+      expect(manager.getSnapshot(created.generationId).state).toBe(GenerationState.COMPLETED);
+      vi.advanceTimersByTime(1);
+      expect(() => manager.getSnapshot(created.generationId)).toThrow(
+        expect.objectContaining({ code: ErrorCode.GENERATION_NOT_FOUND }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('does not TTL-evict an active generation', async () => {

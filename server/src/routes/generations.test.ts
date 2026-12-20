@@ -171,6 +171,20 @@ async function readTerminal(reader: SseReader): Promise<EventRecord[]> {
   }
 }
 
+/**
+ * Reads through EOF so duplicate-terminal counting covers the whole stream,
+ * not just the prefix up to the first terminal event. Only valid once the
+ * server has ended the response (it ends after the terminal event).
+ */
+async function readToEof(reader: SseReader): Promise<EventRecord[]> {
+  const events: EventRecord[] = [];
+  while (true) {
+    const event = await reader.nextEvent();
+    if (event === null) return events;
+    events.push(event);
+  }
+}
+
 function data(event: { data: string }): TestJson {
   return JSON.parse(event.data) as TestJson;
 }
@@ -462,13 +476,39 @@ describe('generation HTTP/SSE routes', () => {
     gate.resolve();
     const cancelResponse = await cancelRequest;
     await cancelResponse.json();
-    const events = await readTerminal(reader);
+    // Read through EOF before counting terminals so a late duplicate would
+    // be observed rather than truncated away.
+    const events = await readToEof(reader);
     const terminalEvents = events.filter((event) => event.event === 'terminal');
     expect(terminalEvents).toHaveLength(1);
     const final = await snapshot(ctx.baseUrl, created.body.generationId);
     expect([GenerationState.COMPLETED, GenerationState.CANCELLED]).toContain(final.body.state);
     expect(terminalEvents[0] && data(terminalEvents[0]).state).toBe(final.body.state);
     await reader.cancel();
+  });
+
+  it('reconnecting after the terminal state receives snapshot, one terminal, then EOF', async () => {
+    const ctx = await startContext();
+    const created = await postGeneration(ctx.baseUrl);
+    const first = await openSse(
+      `${ctx.baseUrl}/api/generations/${created.body.generationId}/stream`,
+    );
+    const firstEvents = await readToEof(first);
+    expect(firstEvents.filter((event) => event.event === 'terminal')).toHaveLength(1);
+    await first.cancel();
+
+    // Wait-for-terminal-then-reconnect: the record is terminal, so the new
+    // observer gets the current snapshot, exactly one terminal event, and
+    // then the server closes the stream.
+    const reconnected = await openSse(
+      `${ctx.baseUrl}/api/generations/${created.body.generationId}/stream`,
+    );
+    const events = await readToEof(reconnected);
+    expect(events[0]?.event).toBe('snapshot');
+    expect(events.filter((event) => event.event === 'terminal')).toHaveLength(1);
+    expect(data(events.at(-1)!).state).toBe(GenerationState.COMPLETED);
+    expect(ctx.provider.cancelCalls).toEqual([]);
+    await reconnected.cancel();
   });
 
   it('INV-06: SSE disconnect does not cancel; reconnect receives snapshot then live events', async () => {
