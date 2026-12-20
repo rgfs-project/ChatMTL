@@ -34,3 +34,28 @@ export function validateBody<S extends z.ZodType>(schema: S): RequestHandler {
     next();
   };
 }
+
+/**
+ * Rejects requests that supplied a body which express.json() did not parse
+ * (for example text/plain), so unparsed bytes can never reach a handler as
+ * `undefined` and slip past an optional schema. A genuinely empty request (no
+ * Content-Length/Transfer-Encoding body) stays valid for routes such as
+ * cancel that legitimately allow no body. Mounted once, after express.json().
+ */
+export function rejectUnparsedBody(): RequestHandler {
+  return (req, _res, next) => {
+    if (req.body !== undefined) {
+      next();
+      return;
+    }
+    const contentLength = req.headers['content-length'];
+    const suppliedBody =
+      (contentLength !== undefined && contentLength !== '0') ||
+      req.headers['transfer-encoding'] !== undefined;
+    if (suppliedBody) {
+      next(AppError.validation('Request body must be sent as valid JSON'));
+      return;
+    }
+    next();
+  };
+}

@@ -7,6 +7,7 @@ import { notFoundHandler } from './middleware/not-found';
 import type { Provider } from './providers/types';
 import { createGenerationRouter } from './routes/generations';
 import { createHealthRouter } from './routes/health';
+import { rejectUnparsedBody } from './validation';
 
 /** JSON body size limit for all routes (Phase 1 decision: 100kb). */
 export const JSON_BODY_LIMIT = '100kb';
@@ -36,6 +37,7 @@ export function createApp(logger: Logger, options: AppOptions = {}): Express {
 
   app.disable('x-powered-by');
   app.use(express.json({ limit: JSON_BODY_LIMIT }));
+  app.use(rejectUnparsedBody());
 
   app.use('/api', createHealthRouter());
   app.use('/api', createGenerationRouter(manager, { heartbeatMs: options.heartbeatMs }));

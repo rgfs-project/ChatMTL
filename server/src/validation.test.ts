@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { createErrorHandler } from './middleware/error-handler';
 import { notFoundHandler } from './middleware/not-found';
 import { createNullLogger } from './logger';
-import { strictObject, validateBody } from './validation';
+import { rejectUnparsedBody, strictObject, validateBody } from './validation';
 
 // INV-02: every request body is schema-validated and unknown fields are
 // rejected. These tests mount the real validation helper and error middleware
@@ -14,6 +14,7 @@ import { strictObject, validateBody } from './validation';
 function buildApp() {
   const app = express();
   app.use(express.json());
+  app.use(rejectUnparsedBody());
 
   const schema = strictObject({
     name: z.string().min(1),
@@ -22,6 +23,11 @@ function buildApp() {
 
   app.post('/echo', validateBody(schema), (req, res) => {
     res.status(200).json({ received: req.body });
+  });
+
+  const optionalEmptySchema = z.strictObject({}).optional();
+  app.post('/optional', validateBody(optionalEmptySchema), (req, res) => {
+    res.status(200).json({ received: req.body ?? null });
   });
 
   app.use(notFoundHandler);
@@ -71,5 +77,49 @@ describe('validateBody (INV-02)', () => {
       .post('/echo')
       .send({ name: 'ada', extra: 'secret-value' });
     expect(JSON.stringify(bad.body)).not.toContain('secret-value');
+  });
+
+  it('INV-02: rejects a supplied body that express.json() did not parse (text/plain)', async () => {
+    const response = await supertest(buildApp())
+      .post('/echo')
+      .set('Content-Type', 'text/plain')
+      .send('{"name":"ada"}');
+    expect(response.status).toBe(400);
+    expect(response.body.error.code).toBe('VALIDATION');
+  });
+
+  it('INV-02: rejects a text/plain body on an optional-body route instead of treating it as undefined', async () => {
+    const response = await supertest(buildApp())
+      .post('/optional')
+      .set('Content-Type', 'text/plain')
+      .send('garbage-that-must-not-cancel-anything');
+    expect(response.status).toBe(400);
+    expect(response.body.error.code).toBe('VALIDATION');
+  });
+
+  it('INV-02: preserves a legitimately empty body on an optional-body route', async () => {
+    const empty = await supertest(buildApp()).post('/optional');
+    expect(empty.status).toBe(200);
+
+    const emptyJson = await supertest(buildApp())
+      .post('/optional')
+      .set('Content-Type', 'application/json')
+      .send('{}');
+    expect(emptyJson.status).toBe(200);
+    expect(emptyJson.body).toEqual({ received: {} });
+  });
+
+  it('INV-02: rejects non-object JSON bodies on an optional-body route', async () => {
+    const nullBody = await supertest(buildApp())
+      .post('/optional')
+      .set('Content-Type', 'application/json')
+      .send('null');
+    expect(nullBody.status).toBe(400);
+
+    const stringBody = await supertest(buildApp())
+      .post('/optional')
+      .set('Content-Type', 'application/json')
+      .send('"text"');
+    expect(stringBody.status).toBe(400);
   });
 });

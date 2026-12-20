@@ -286,6 +286,65 @@ describe('generation HTTP/SSE routes', () => {
     ).toHaveLength(0);
   });
 
+  it('INV-02: rejects top-level unknown fields and unparsed text/plain bodies', async () => {
+    const ctx = await startContext();
+
+    const topLevelExtra = await postGeneration(ctx.baseUrl, {
+      model: 'mock-model',
+      messages: [{ role: 'user', content: 'hello' }],
+      extra: 'top-level',
+    });
+    expect(topLevelExtra.response.status).toBe(400);
+    expect(topLevelExtra.body.error.code).toBe(ErrorCode.VALIDATION);
+
+    const textPlain = await fetch(`${ctx.baseUrl}/api/generations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain', Accept: 'application/json' },
+      body: JSON.stringify({ model: 'mock-model', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    expect(textPlain.status).toBe(400);
+    expect(((await textPlain.json()) as TestJson).error.code).toBe(ErrorCode.VALIDATION);
+    expect(ctx.manager.size).toBe(0);
+  });
+
+  it('INV-02: cancel rejects garbage/unknown bodies but preserves a legitimately empty request', async () => {
+    const gate = deferred();
+    const ctx = await startContext(controlledStream(gate));
+    const created = await postGeneration(ctx.baseUrl);
+    const id = created.body.generationId;
+
+    // text/plain garbage must not cancel: express.json() skips it and the
+    // unparsed-body guard rejects it before the optional cancel schema.
+    const garbage = await fetch(`${ctx.baseUrl}/api/generations/${encodeURIComponent(id)}/cancel`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: 'garbage-that-must-not-cancel',
+    });
+    expect(garbage.status).toBe(400);
+    expect(((await garbage.json()) as TestJson).error.code).toBe(ErrorCode.VALIDATION);
+    expect(ctx.manager.getSnapshot(id).state).toBe(GenerationState.STREAMING);
+
+    // Unknown fields in a JSON cancel body are rejected too.
+    const unknownField = await fetch(
+      `${ctx.baseUrl}/api/generations/${encodeURIComponent(id)}/cancel`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{"unexpected":true}',
+      },
+    );
+    expect(unknownField.status).toBe(400);
+    expect(ctx.manager.getSnapshot(id).state).toBe(GenerationState.STREAMING);
+
+    // A legitimately empty cancel request (no body at all) still works.
+    const empty = await fetch(`${ctx.baseUrl}/api/generations/${encodeURIComponent(id)}/cancel`, {
+      method: 'POST',
+    });
+    expect(empty.status).toBe(200);
+    expect(((await empty.json()) as TestJson).state).toBe(GenerationState.CANCELLED);
+    gate.resolve();
+  });
+
   it('normalizes model discovery failures without upstream details', async () => {
     const ctx = await startContext(undefined, {
       onModels: (_request, response) => {
