@@ -733,4 +733,119 @@ describe('probe-provider truthfulness', () => {
     expect(tokenize?.status).toBe('verified');
     expect(tokenize?.detail).toContain('tokens array observed (3 entries)');
   });
+
+  it('truncates on an oversized comment line even when a valid terminal follows in the same read', async () => {
+    // Every complete line counts toward the bound before it is discarded: an
+    // oversized comment cannot bypass the cap, and the later valid terminal
+    // cannot retroactively make the stream clean.
+    let upstreamCancelled = false;
+    const comment = `:${'x'.repeat(1_100_000)}\n\n`;
+    const terminal = `data: ${JSON.stringify(chatChunk({ content: 'final' }, 'stop'))}\n\n`;
+    const giant = new TextEncoder().encode(comment + terminal);
+    await withSingleReadUpstream(
+      giant,
+      () => {
+        upstreamCancelled = true;
+      },
+      async () => {
+        const result = await probeStream(settings('http://127.0.0.1:9', 5_000), 'mock-model');
+        expect(result.facts.truncated).toBe(true);
+        expect(result.facts.cleanFinish).toBe(false);
+        expect(result.finish.status).toBe('UNVERIFIED');
+      },
+    );
+    expect(upstreamCancelled).toBe(true);
+  });
+
+  it('truncates on an oversized non-data field even when a valid terminal follows in the same read', async () => {
+    let upstreamCancelled = false;
+    const field = `event: ${'x'.repeat(1_100_000)}\n\n`;
+    const terminal = `data: ${JSON.stringify(chatChunk({ content: 'final' }, 'stop'))}\n\n`;
+    const giant = new TextEncoder().encode(field + terminal);
+    await withSingleReadUpstream(
+      giant,
+      () => {
+        upstreamCancelled = true;
+      },
+      async () => {
+        const result = await probeStream(settings('http://127.0.0.1:9', 5_000), 'mock-model');
+        expect(result.facts.truncated).toBe(true);
+        expect(result.facts.cleanFinish).toBe(false);
+        expect(result.finish.status).toBe('UNVERIFIED');
+      },
+    );
+    expect(upstreamCancelled).toBe(true);
+  });
+
+  it('enforces the probe cap in UTF-8 wire bytes for multibyte complete lines and data payloads', async () => {
+    // 400k € characters are 400k UTF-16 code units but ~1.2MB of wire bytes:
+    // under UTF-16 accounting this line would pass the 1MB cap.
+    let upstreamCancelled = false;
+    const line = `data: ${JSON.stringify(chatChunk({ content: '€'.repeat(400_000) }))}\n\n`;
+    const terminal = `data: ${JSON.stringify(chatChunk({}, 'stop'))}\n\n`;
+    const giant = new TextEncoder().encode(line + terminal);
+    await withSingleReadUpstream(
+      giant,
+      () => {
+        upstreamCancelled = true;
+      },
+      async () => {
+        const result = await probeStream(settings('http://127.0.0.1:9', 5_000), 'mock-model');
+        expect(result.facts.truncated).toBe(true);
+        expect(result.facts.cleanFinish).toBe(false);
+        expect(result.chunkShape.status).toBe('UNVERIFIED');
+      },
+    );
+    expect(upstreamCancelled).toBe(true);
+  });
+
+  it('enforces the probe leftover cap in UTF-8 wire bytes for multibyte content', async () => {
+    // 400k € with no newline: ~1.2MB of wire bytes left unparsed (400k units
+    // under UTF-16 accounting, which would not trip the cap and would instead
+    // hang until the deadline).
+    let upstreamCancelled = false;
+    const giant = new TextEncoder().encode(`data: ${'€'.repeat(400_000)}`);
+    await withSingleReadUpstream(
+      giant,
+      () => {
+        upstreamCancelled = true;
+      },
+      async () => {
+        const result = await probeStream(settings('http://127.0.0.1:9', 800), 'mock-model');
+        expect(result.facts.truncated).toBe(true);
+        expect(result.facts.timedOut).toBe(false);
+        expect(result.chunkShape.status).toBe('UNVERIFIED');
+      },
+    );
+    expect(upstreamCancelled).toBe(true);
+  });
+
+  async function propsRowFor(nCtx: number) {
+    mock = await startMockProvider({
+      onOther: (_request, response) => {
+        response.writeHead(200, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({ n_ctx: nCtx }));
+      },
+    });
+    const observations = await liveObservations(settings(mock.baseUrl));
+    return observations['Context length discovery (/props and router mode)'];
+  }
+
+  it('keeps context discovery UNVERIFIED for a zero n_ctx', async () => {
+    const props = await propsRowFor(0);
+    expect(props?.status).toBe('UNVERIFIED');
+    expect(props?.detail).toContain('not a positive integer');
+  });
+
+  it('keeps context discovery UNVERIFIED for a negative n_ctx', async () => {
+    const props = await propsRowFor(-5);
+    expect(props?.status).toBe('UNVERIFIED');
+    expect(props?.detail).toContain('not a positive integer');
+  });
+
+  it('keeps context discovery UNVERIFIED for a fractional n_ctx', async () => {
+    const props = await propsRowFor(4096.5);
+    expect(props?.status).toBe('UNVERIFIED');
+    expect(props?.detail).toContain('not a positive integer');
+  });
 });

@@ -54,8 +54,16 @@ const notesPath = fileURLToPath(new URL('../docs/provider-notes.md', import.meta
 const UNKNOWN_MODEL = '__chatds_probe_unknown_model__';
 /** Hard bound for any single upstream JSON read (models, props, errors). */
 const MAX_PROBE_JSON_BYTES = 262_144;
-/** Hard bound for one buffered SSE event/line buffer while probing streams. */
+/**
+ * Hard bound (in UTF-8 wire bytes) for one parsing batch of complete SSE
+ * lines, one buffered data event, and the unparsed leftover buffer.
+ */
 const MAX_PROBE_EVENT_BYTES = 1_000_000;
+
+/** UTF-8 wire-byte length: bounds count transmitted bytes, not UTF-16 code units. */
+function wireBytes(value: string): number {
+  return Buffer.byteLength(value, 'utf8');
+}
 /** How many sanitized chunk shapes are retained for the notes. */
 const MAX_PROBE_RETAINED_SHAPES = 5;
 /** Cap on distinct finish reasons retained per stream. */
@@ -372,6 +380,14 @@ async function probeProps(settings: ProviderSettings): Promise<Observation> {
       `HTTP ${result.response.status}; n_ctx not discovered in sanitized shape ${shape}; context discovery UNVERIFIED`,
     );
   }
+  // Match the provider contract: a context length must be a positive
+  // integer. Zero, negative, and fractional values are negative evidence
+  // only, never verified context discovery.
+  if (!Number.isInteger(nCtx) || nCtx <= 0) {
+    return unverified(
+      `HTTP ${result.response.status}; n_ctx ${sanitizeNoteField(String(nCtx), 32)} is not a positive integer (negative evidence only); sanitized shape ${shape}; context discovery UNVERIFIED`,
+    );
+  }
   return verified(
     `HTTP ${result.response.status}; n_ctx number (${nCtx}); sanitized shape ${shape}`,
   );
@@ -564,6 +580,10 @@ export async function probeStream(
     let dataSize = 0;
     let done = false;
     let stopped = false;
+    // Wire bytes of complete lines parsed in the current batch (reset per
+    // read). Every complete line counts before it is handled or discarded;
+    // only bytes after an already honored terminal event are exempt.
+    let parsedBytes = 0;
 
     const consume = (data: string) => {
       if (data === '[DONE]') {
@@ -619,6 +639,19 @@ export async function probeStream(
       }
     };
     const consumeLine = (line: string) => {
+      // Account every complete line BEFORE handling or discarding it —
+      // comments, event:/id:/retry:/unknown fields, and blank separators
+      // included — so an oversized non-data line cannot bypass the cap, and a
+      // later valid terminal cannot retroactively clean an earlier oversized
+      // line. Only bytes after an already honored terminal event are exempt:
+      // parsing stops there and later lines are never accounted. All
+      // accounting is in UTF-8 wire bytes (+1 for the newline).
+      parsedBytes += wireBytes(line) + 1;
+      if (parsedBytes > MAX_PROBE_EVENT_BYTES) {
+        facts.truncated = true;
+        stopped = true;
+        return;
+      }
       const normalized = line.endsWith('\r') ? line.slice(0, -1) : line;
       if (normalized === '') {
         if (dataLines.length > 0) consume(dataLines.join('\n'));
@@ -628,7 +661,7 @@ export async function probeStream(
         let value = normalized.slice(5);
         if (value.startsWith(' ')) value = value.slice(1);
         dataLines.push(value);
-        dataSize += value.length + 1;
+        dataSize += wireBytes(value) + 1;
         if (dataSize > MAX_PROBE_EVENT_BYTES) {
           facts.truncated = true;
           stopped = true;
@@ -643,11 +676,13 @@ export async function probeStream(
         if (chunk.done) {
           eof = true;
           buffer += decoder.decode();
+          parsedBytes = 0;
           if (buffer.length > 0) consumeLine(buffer);
           if (dataLines.length > 0) consume(dataLines.join('\n'));
           break;
         }
         buffer += decoder.decode(chunk.value, { stream: true });
+        parsedBytes = 0;
         let newlineIndex: number;
         while ((newlineIndex = buffer.indexOf('\n')) >= 0) {
           const line = buffer.slice(0, newlineIndex);
@@ -659,12 +694,14 @@ export async function probeStream(
         }
         // Bounds apply only to unparsed leftover data, after complete events
         // (especially the terminal chunk) have been handled: a single
-        // coalesced read whose valid terminal event is followed by enough late
-        // lines to exceed the cap is honored, and every later byte in that
-        // read is ignored. Oversized individual events still fail via the
-        // per-event bound in consumeLine, and an unbounded leftover (no
-        // newline) still fails here.
-        if (!stopped && !done && buffer.length > MAX_PROBE_EVENT_BYTES) {
+        // coalesced read whose valid terminal event is followed by oversized
+        // late lines is honored, and every later byte in that read is ignored.
+        // Every complete line counts toward the per-batch bound in consumeLine
+        // before it is handled or discarded, so oversized comments and other
+        // non-data fields cannot bypass the cap; oversized individual data
+        // events still fail via the per-event bound, and an unbounded leftover
+        // (no newline) still fails here. All accounting is in UTF-8 wire bytes.
+        if (!stopped && !done && wireBytes(buffer) > MAX_PROBE_EVENT_BYTES) {
           facts.truncated = true;
           stopped = true;
         }
