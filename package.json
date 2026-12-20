@@ -11,7 +11,7 @@
   "scripts": {
     "dev": "concurrently -k -n server,client -c blue,green \"npm:dev:server\" \"npm:dev:client\"",
     "dev:client": "vite",
-    "dev:server": "tsx watch --tsconfig tsconfig.server.json server/src/index.ts",
+    "dev:server": "node --watch --import tsx server/src/index.ts",
     "build": "npm run build:client && npm run build:server",
     "build:client": "vite build",
     "build:server": "esbuild server/src/index.ts --bundle --platform=node --format=esm --target=node22 --packages=external --alias:@shared=./shared/src --outfile=dist/server/index.js",
