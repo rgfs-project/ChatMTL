@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import App from './App';
@@ -23,6 +23,16 @@ function jsonResponse(body: unknown, ok = true, status = 200): Response {
   return { ok, status, json: () => Promise.resolve(body) } as unknown as Response;
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
+
 describe('App health status UI', () => {
   it('shows the loading state, then the health result with its version', async () => {
     fetchMock.mockResolvedValue(jsonResponse({ status: 'ok', version: '0.1.0' }));
@@ -30,7 +40,7 @@ describe('App health status UI', () => {
     render(<App />);
 
     expect(screen.getByRole('status').textContent).toContain('Checking server status');
-    expect(await screen.findByText('Server is ok.')).toBeTruthy();
+    expect(await screen.findByText('Server is running.')).toBeTruthy();
     expect(screen.getByText('Version 0.1.0')).toBeTruthy();
     expect(fetchMock).toHaveBeenCalledWith(
       '/api/health',
@@ -38,16 +48,106 @@ describe('App health status UI', () => {
     );
   });
 
-  it('shows the error state with the canonical API error message', async () => {
+  it('keeps live-region containers persistent while async content changes', async () => {
+    const initialRequest = deferred<Response>();
+    const recheckRequest = deferred<Response>();
+    fetchMock
+      .mockReturnValueOnce(initialRequest.promise)
+      .mockReturnValueOnce(recheckRequest.promise);
+
+    render(<App />);
+
+    const statusRegion = screen.getByRole('status');
+    const alertRegion = screen.getByRole('alert');
+    expect(statusRegion.textContent).toContain('Checking server status');
+    expect(alertRegion.textContent).toBe('');
+
+    await act(async () => {
+      initialRequest.resolve(jsonResponse({ status: 'ok', version: '0.1.0' }));
+      await initialRequest.promise;
+    });
+
+    expect(await screen.findByText('Server is running.')).toBeTruthy();
+    expect(screen.getByRole('status')).toBe(statusRegion);
+    expect(screen.getByRole('alert')).toBe(alertRegion);
+    expect(statusRegion.textContent).toContain('Version 0.1.0');
+    expect(alertRegion.textContent).toBe('');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+    expect(screen.getByRole('status')).toBe(statusRegion);
+    expect(screen.getByRole('alert')).toBe(alertRegion);
+    expect(statusRegion.textContent).toContain('Checking server status');
+
+    await act(async () => {
+      recheckRequest.reject(new TypeError('browser-specific network detail'));
+      await recheckRequest.promise.catch(() => undefined);
+    });
+
+    expect(await screen.findByText('Cannot connect to the server.')).toBeTruthy();
+    expect(screen.getByRole('status')).toBe(statusRegion);
+    expect(screen.getByRole('alert')).toBe(alertRegion);
+    expect(statusRegion.textContent).toBe('');
+    expect(alertRegion.textContent).toContain('Make sure the server is running');
+    expect(alertRegion.textContent).not.toContain('browser-specific network detail');
+  });
+
+  it('distinguishes an HTTP error from a network failure', async () => {
     fetchMock.mockResolvedValue(
       jsonResponse({ error: { code: 'INTERNAL', message: 'Internal server error' } }, false, 500),
     );
 
     render(<App />);
 
-    expect(await screen.findByRole('alert')).toBeTruthy();
-    expect(screen.getByText('Cannot reach the server.')).toBeTruthy();
+    expect(await screen.findByText('The server returned an error.')).toBeTruthy();
     expect(screen.getByText('Internal server error')).toBeTruthy();
+    expect(screen.getByText('Select Check again to retry.')).toBeTruthy();
+    expect(screen.queryByText('Cannot connect to the server.')).toBeNull();
+  });
+
+  it('shows actionable network guidance without raw browser error text', async () => {
+    fetchMock.mockRejectedValue(new TypeError('Failed to fetch'));
+
+    render(<App />);
+
+    expect(await screen.findByText('Cannot connect to the server.')).toBeTruthy();
+    expect(
+      screen.getByText('Make sure the server is running, then select Check again.'),
+    ).toBeTruthy();
+    expect(screen.queryByText('Failed to fetch')).toBeNull();
+    expect(screen.queryByText('The server returned an error.')).toBeNull();
+  });
+
+  it('does not misreport a malformed success response as a network failure', async () => {
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: () => Promise.reject(new SyntaxError('Unexpected token <')),
+    } as unknown as Response);
+
+    render(<App />);
+
+    expect(await screen.findByText('The server returned an invalid response.')).toBeTruthy();
+    expect(screen.getByText('Select Check again to retry.')).toBeTruthy();
+    expect(screen.queryByText('Cannot connect to the server.')).toBeNull();
+    expect(screen.queryByText('Unexpected token <')).toBeNull();
+  });
+
+  it('ignores aborted requests without replacing the persistent regions', async () => {
+    fetchMock.mockRejectedValue(new DOMException('Aborted', 'AbortError'));
+
+    render(<App />);
+
+    const statusRegion = screen.getByRole('status');
+    const alertRegion = screen.getByRole('alert');
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(screen.getByRole('status')).toBe(statusRegion);
+    expect(screen.getByRole('alert')).toBe(alertRegion);
+    expect(statusRegion.textContent).toContain('Checking server status');
+    expect(alertRegion.textContent).toBe('');
+    expect(screen.queryByText('Cannot connect to the server.')).toBeNull();
   });
 
   it('rechecks on demand via the Check again button', async () => {
@@ -58,11 +158,11 @@ describe('App health status UI', () => {
       .mockResolvedValueOnce(jsonResponse({ status: 'ok', version: '0.1.0' }));
 
     render(<App />);
-    expect(await screen.findByRole('alert')).toBeTruthy();
+    expect(await screen.findByText('The server returned an error.')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
 
-    expect(await screen.findByText('Server is ok.')).toBeTruthy();
+    expect(await screen.findByText('Server is running.')).toBeTruthy();
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });

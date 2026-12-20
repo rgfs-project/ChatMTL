@@ -2,11 +2,12 @@ import { useCallback, useEffect, useState } from 'react';
 
 import type { HealthResponse } from '@shared/health';
 
-import { fetchHealth } from './api/health';
+import { fetchHealth, HealthHttpError, HealthNetworkError, isAbortError } from './api/health';
 
 type HealthState =
   | { kind: 'loading' }
-  | { kind: 'error'; message: string }
+  | { kind: 'error'; reason: 'network' | 'response' }
+  | { kind: 'error'; reason: 'http'; message: string }
   | { kind: 'ready'; health: HealthResponse };
 
 export default function App() {
@@ -18,13 +19,18 @@ export default function App() {
     request
       .then((health) => setState({ kind: 'ready', health }))
       .catch((error: unknown) => {
-        if (error instanceof DOMException && error.name === 'AbortError') {
+        if (isAbortError(error)) {
           return;
         }
-        setState({
-          kind: 'error',
-          message: error instanceof Error ? error.message : 'Unknown error',
-        });
+        if (error instanceof HealthHttpError) {
+          setState({ kind: 'error', reason: 'http', message: error.message });
+          return;
+        }
+        if (error instanceof HealthNetworkError) {
+          setState({ kind: 'error', reason: 'network' });
+          return;
+        }
+        setState({ kind: 'error', reason: 'response' });
       });
   }, []);
 
@@ -45,21 +51,35 @@ export default function App() {
       <p className="subtitle">Self-hosted chat with canonical Markdown storage.</p>
 
       <section aria-label="Server status" className="status">
-        {state.kind === 'loading' && <p role="status">Checking server status…</p>}
+        <div role="status" aria-live="polite" aria-atomic="true">
+          {state.kind === 'loading' && <p>Checking server status…</p>}
 
-        {state.kind === 'error' && (
-          <div role="alert">
-            <p className="status-line status-error">Cannot reach the server.</p>
-            <p className="meta">{state.message}</p>
-          </div>
-        )}
+          {state.kind === 'ready' && (
+            <>
+              <p className="status-line status-ok">Server is running.</p>
+              <p className="meta">Version {state.health.version}</p>
+            </>
+          )}
+        </div>
 
-        {state.kind === 'ready' && (
-          <div role="status">
-            <p className="status-line status-ok">Server is ok.</p>
-            <p className="meta">Version {state.health.version}</p>
-          </div>
-        )}
+        <div role="alert" aria-live="assertive" aria-atomic="true">
+          {state.kind === 'error' && (
+            <>
+              <p className="status-line status-error">
+                {state.reason === 'network'
+                  ? 'Cannot connect to the server.'
+                  : state.reason === 'http'
+                    ? 'The server returned an error.'
+                    : 'The server returned an invalid response.'}
+              </p>
+              {state.reason === 'network' && (
+                <p className="meta">Make sure the server is running, then select Check again.</p>
+              )}
+              {state.reason === 'http' && <p className="meta">{state.message}</p>}
+              {state.reason !== 'network' && <p className="meta">Select Check again to retry.</p>}
+            </>
+          )}
+        </div>
 
         <button type="button" className="button" onClick={handleRecheck}>
           Check again
