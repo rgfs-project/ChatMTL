@@ -44,6 +44,7 @@ ChatDS is a self-hosted, multi-user chat application with canonical Markdown sto
 All persistent state lives under `DATA_DIR` (default `./data`). See contracts §1 for the complete layout.
 
 Key points:
+
 - One directory per user: `data/<user-uuid>/`
 - Canonical conversations: `chats/<conversation-uuid>.md`
 - Derived index: `index/chats.json` (deletable, rebuildable)
@@ -52,6 +53,7 @@ Key points:
 ## Conversation Format
 
 Conversations use `formatVersion: 1` Markdown with:
+
 - YAML front matter (exactly 4 keys: `formatVersion`, `title`, `createdAt`, `updatedAt`)
 - HTML comment delimiters for messages: `<!-- cc:user id=... -->`
 - Four block types: `system`, `user`, `reasoning`, `assistant`
@@ -102,6 +104,7 @@ npm run verify        # Full verification (build + smoke test)
 
 Each phase has its own prompt in `.Phases/`. Read the phase prompt, the contracts, and `ARCHITECTURE.md` before starting work.
 
-### Current Phase: None (repository initialized)
+### Current Phase: Phase 1 complete (Foundation)
 
-Start with Phase 1: `.Phases/phase-01-foundation.md`
+Phase 1 is implemented and tagged `phase-1`. Next: Phase 2 —
+`.Phases/phase-02-llamacpp-chat.md`

@@ -2,6 +2,8 @@
 
 A self-hosted, multi-user chat application with canonical Markdown storage, multi-provider LLM support, and a privacy-first architecture.
 
+> **Status**: Phase 1 (Foundation) is complete — toolchain, validated configuration, canonical error contract, strict validation/DTO conventions, structured redacting logs, `GET /api/health`, health UI, verification tooling, and CI. Later phases build on this foundation; see [Development Phases](#development-phases).
+
 ## Overview
 
 ChatDS is built on the principle that **the workspace belongs to the user**. Conversations are stored as human-readable Markdown files, the model/provider is replaceable, and all persistent state lives under a single `data/` directory that you control.
@@ -25,6 +27,35 @@ ChatDS is built on the principle that **the workspace belongs to the user**. Con
 ## Project Structure
 
 ```
+client/                     # React 19 + TypeScript + Vite frontend
+├── index.html              # Pre-paint color-scheme script (docs/DESIGN.md §8)
+└── src/
+    ├── main.tsx            # Entry point (React StrictMode)
+    ├── App.tsx             # Health page: loading / error / result states
+    ├── api/health.ts       # Typed GET /api/health client
+    └── styles.css          # Flat design tokens, light/dark (docs/DESIGN.md)
+server/                     # Node 22 + Express 5 + TypeScript backend
+└── src/
+    ├── index.ts            # Boot: config → logger → app → listen (loopback)
+    ├── app.ts              # Express wiring: JSON limit → routes → 404 → errors
+    ├── config.ts           # Environment validated once at boot (fail fast)
+    ├── logger.ts           # Structured JSON logs with secret redaction
+    ├── validation.ts       # Strict Zod bodies; unknown fields rejected
+    ├── shutdown.ts         # Graceful SIGINT/SIGTERM shutdown
+    ├── errors/app-error.ts # AppError → canonical status/code/details
+    ├── middleware/         # Canonical error handler + 404 handler
+    └── routes/health.ts    # GET /api/health → { status: "ok", version }
+shared/                     # Shared types/DTOs via the @shared/* alias
+└── src/
+    ├── errors.ts           # ErrorCode (Phase 1 codes) + canonical error DTO
+    ├── health.ts           # HealthResponse DTO + explicit builder
+    └── version.ts          # APP_VERSION (test-locked to package.json)
+scripts/
+└── verify.mjs              # Build + real-server smoke test (ephemeral port)
+.github/
+├── workflows/ci.yml        # Every quality gate + npm audit on each push
+├── workflows/codeql.yml    # CodeQL security analysis
+└── dependabot.yml          # Weekly grouped dependency updates
 .Phases/                    # Phase-by-phase implementation prompts
 ├── 00-contracts.md         # Shared contracts (storage, format, invariants)
 ├── phase-01-foundation.md  # Project setup, CI, health endpoint
@@ -48,52 +79,103 @@ ChatDS is built on the principle that **the workspace belongs to the user**. Con
 
 The project is implemented in 14 phases, each building on the previous:
 
-| Phase | Focus | Key Deliverables |
-|-------|-------|------------------|
-| 1 | Foundation | Project setup, CI, error handling, health endpoint |
-| 2 | LLM Integration | llama.cpp provider, SSE streaming, generation lifecycle |
-| 3 | Persistence | Markdown storage, conversation index, atomic writes |
-| 4 | Auth | Multi-user, sessions, CSRF, authorization |
-| 5 | Providers | Multi-provider support, model discovery, SSRF protection |
-| 6 | Streaming | Replay, reconnection, checkpoints, restart recovery |
-| 7 | Core UI | Chat interface, Markdown rendering, scroll management |
-| 8 | State | Client state, optimistic updates, request lifecycle |
-| 9 | Admin | User management, provider config, audit log |
-| 10 | Mobile | Responsive layout, touch interactions |
-| 11 | Uploads | File attachments, image support, quotas |
-| 12 | Security | Rate limiting, CSP, security hardening |
-| 13 | Testing | Invariant audit, E2E coverage, clean-checkout proof |
-| 14 | Polish | Design tokens, themes, accessibility (WCAG 2.2 AA) |
+| Phase | Focus           | Key Deliverables                                         |
+| ----- | --------------- | -------------------------------------------------------- |
+| 1     | Foundation      | Project setup, CI, error handling, health endpoint       |
+| 2     | LLM Integration | llama.cpp provider, SSE streaming, generation lifecycle  |
+| 3     | Persistence     | Markdown storage, conversation index, atomic writes      |
+| 4     | Auth            | Multi-user, sessions, CSRF, authorization                |
+| 5     | Providers       | Multi-provider support, model discovery, SSRF protection |
+| 6     | Streaming       | Replay, reconnection, checkpoints, restart recovery      |
+| 7     | Core UI         | Chat interface, Markdown rendering, scroll management    |
+| 8     | State           | Client state, optimistic updates, request lifecycle      |
+| 9     | Admin           | User management, provider config, audit log              |
+| 10    | Mobile          | Responsive layout, touch interactions                    |
+| 11    | Uploads         | File attachments, image support, quotas                  |
+| 12    | Security        | Rate limiting, CSP, security hardening                   |
+| 13    | Testing         | Invariant audit, E2E coverage, clean-checkout proof      |
+| 14    | Polish          | Design tokens, themes, accessibility (WCAG 2.2 AA)       |
 
 ## Getting Started
 
 ### Prerequisites
 
-- Node.js 22+
+- Node.js 22 (see `.nvmrc`; `engines` enforces `>=22 <23`)
 - npm 10+
 
 ### Installation
 
 ```bash
 npm ci
-cp .env.example .env
+cp .env.example .env   # optional; safe defaults work without it
 npm run dev
 ```
+
+`npm run dev` starts both the API server (http://127.0.0.1:3000) and the Vite
+dev client (http://localhost:5173), which proxies `/api` to the server. Open
+the client URL to see the health page.
+
+### Configuration
+
+One module (`server/src/config.ts`) validates the environment once at boot and
+fails fast with a clear message. Supported variables (see `.env.example`):
+
+| Variable    | Default       | Meaning                                                 |
+| ----------- | ------------- | ------------------------------------------------------- |
+| `PORT`      | `3000`        | HTTP port (`0` = ephemeral, used by `verify`)           |
+| `DATA_DIR`  | `./data`      | Root of all persistent state (boundary only in Phase 1) |
+| `NODE_ENV`  | `development` | `development` \| `test` \| `production`                 |
+| `LOG_LEVEL` | `info`        | `debug` \| `info` \| `warn` \| `error`                  |
+
+The server binds to loopback (`127.0.0.1`) only — ChatDS is local-first and
+single-process.
+
+### Scripts
+
+| Script         | What it does                                                    |
+| -------------- | --------------------------------------------------------------- |
+| `dev`          | Run dev server + dev client together                            |
+| `dev:server`   | API server with watch reload (tsx)                              |
+| `dev:client`   | Vite dev client with `/api` proxy                               |
+| `build`        | Build client (Vite) and server (esbuild bundle) into `dist/`    |
+| `start`        | Run the built server (`node dist/server/index.js`)              |
+| `preview`      | Serve the built client (Vite preview, `/api` proxied)           |
+| `test`         | Run the Vitest suite (server, shared, client)                   |
+| `test:watch`   | Vitest in watch mode                                            |
+| `typecheck`    | Strict TypeScript check across all projects                     |
+| `lint`         | ESLint 9 flat config                                            |
+| `format`       | Prettier write                                                  |
+| `format:check` | Prettier check (CI gate)                                        |
+| `verify`       | Build, boot the real server on an ephemeral port, smoke-test it |
 
 ### Building
 
 ```bash
 npm run build
-npm start
+npm start        # API on http://127.0.0.1:3000
+npm run preview  # built client on http://localhost:4173 (proxies /api)
 ```
 
 ### Testing
 
 ```bash
-npm test           # Unit + integration tests
-npm run test:e2e   # End-to-end tests (from Phase 6)
-npm run verify     # Full verification suite
+npm test           # Unit + HTTP (Supertest) + client (jsdom) tests
+npm run test:watch # Watch mode
+npm run verify     # Build + real-server smoke test (health, 404, shutdown)
 ```
+
+End-to-end Playwright tests are introduced in Phase 6. Invariants INV-01…INV-03
+are covered by tests named with their invariant id; see
+[ARCHITECTURE.md](ARCHITECTURE.md) for the mapping.
+
+## CI
+
+Every push and pull request runs (`.github/workflows/ci.yml`):
+`format:check`, `lint`, `typecheck`, `test`, `build`, `verify`, and
+`npm audit --omit=dev --audit-level=high` (blocks on high/critical findings).
+`.github/workflows/codeql.yml` runs CodeQL analysis for JavaScript/TypeScript,
+and `.github/dependabot.yml` opens weekly, grouped dependency PRs (production
+vs development).
 
 ## Data Storage
 
@@ -115,6 +197,9 @@ data/
 ```
 
 **Backup**: Back up the entire `data/` directory. The `index/` subdirectory is derived and can be rebuilt.
+
+**Phase 1 note**: `data/` exists as the persistent boundary (with `.gitkeep`);
+nothing writes to it yet. Storage arrives in Phase 3.
 
 ## Documentation
 
@@ -141,4 +226,4 @@ See [Phase 12](.Phases/phase-12-security-hardening.md) for the complete security
 
 ## License
 
-[Add your license here]
+MIT — see [LICENSE](LICENSE).
