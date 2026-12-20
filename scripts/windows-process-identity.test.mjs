@@ -87,10 +87,16 @@ describe('Windows spawn identity validation', () => {
     ['wrong parent PID', rootRow({ parentProcessId: 999 })],
     ['wrong executable name', rootRow({ name: 'other.exe' })],
     [
+      'wrong executable path with the same name',
+      rootRow({ commandLine: 'D:\\other\\node.exe --watch --import tsx server/src/index.ts' }),
+    ],
+    [
       'wrong saved argument',
       rootRow({ commandLine: 'C:\\node\\node.exe --watch --import tsx other.ts' }),
     ],
-    ['creation outside the spawn window', rootRow({ creationTicks: '999' })],
+    ['extra command-line argument', rootRow({ commandLine: `${ROOT_COMMAND} --extra` })],
+    ['creation after the spawn window', rootRow({ creationTicks: '999' })],
+    ['creation before the spawn window', rootRow({ creationTicks: '49' })],
     ['ambiguous command-line quoting', rootRow({ commandLine: `"${ROOT_COMMAND}` })],
   ])('rejects %s on first capture with zero kill calls', async (_label, candidate) => {
     const tracker = trackerFor(() => [candidate, descendantRow()]);
@@ -137,6 +143,21 @@ describe('Windows identity reuse safety', () => {
 
     await expect(cleanupWindowsProcessTree(cleanupOptions(tracker, kill))).rejects.toThrow(
       /root identity changed|replacement root/,
+    );
+    expect(calls).toEqual([]);
+  });
+
+  it('does not adopt a root that reappears after verified exit', async () => {
+    let rows = validRows();
+    const tracker = trackerFor(() => rows);
+    tracker.capture();
+    rows = [descendantRow()];
+    tracker.capture();
+    rows = validRows();
+    const { kill, calls } = killRecorder();
+
+    await expect(cleanupWindowsProcessTree(cleanupOptions(tracker, kill))).rejects.toThrow(
+      /root PID reappeared after verified exit/,
     );
     expect(calls).toEqual([]);
   });
