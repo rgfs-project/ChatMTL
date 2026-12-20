@@ -2,7 +2,7 @@
 
 A self-hosted, multi-user chat application with canonical Markdown storage, multi-provider LLM support, and a privacy-first architecture.
 
-> **Status**: Phase 1 (Foundation) is complete — toolchain, validated configuration, canonical error contract, strict validation/DTO conventions, structured redacting logs, `GET /api/health`, health UI, verification tooling, and CI. Later phases build on this foundation; see [Development Phases](#development-phases).
+> **Status**: Phase 1 (Foundation) is complete — toolchain, validated configuration, canonical error contract, strict validation/DTO conventions, structured redacting logs, `GET /api/health`, health UI, verification tooling, and CI. Only Phase 1 is implemented; Phases 2–17 are planned. See [Development Phases](#development-phases).
 
 ## Overview
 
@@ -72,12 +72,16 @@ scripts/
 ├── phase-12-security-hardening.md
 ├── phase-13-testing-reliability.md
 ├── phase-14-visual-polish.md
+├── phase-15-file-preview.md
+├── phase-16-web-search.md
+├── phase-17-kiwix.md
 └── instructions.md         # Additional UI behavior specifications
 ```
 
 ## Development Phases
 
-The project is implemented in 14 phases, each building on the previous:
+The project has 17 phase prompts, each building on the previous. Only Phase 1
+is complete; the remaining phases are planned:
 
 | Phase | Focus           | Key Deliverables                                         |
 | ----- | --------------- | -------------------------------------------------------- |
@@ -95,6 +99,9 @@ The project is implemented in 14 phases, each building on the previous:
 | 12    | Security        | Rate limiting, CSP, security hardening                   |
 | 13    | Testing         | Invariant audit, E2E coverage, clean-checkout proof      |
 | 14    | Polish          | Design tokens, themes, accessibility (WCAG 2.2 AA)       |
+| 15    | File Preview    | Inline image, text, and code attachment previews         |
+| 16    | Web Search      | Server-side web search and page-content extraction       |
+| 17    | Kiwix           | Offline ZIM library search and source citations          |
 
 ## Getting Started
 
@@ -135,7 +142,7 @@ single-process.
 | Script         | What it does                                                    |
 | -------------- | --------------------------------------------------------------- |
 | `dev`          | Run dev server + dev client together                            |
-| `dev:server`   | API server with watch reload (tsx)                              |
+| `dev:server`   | API server with Node watch reload (`node --watch --import tsx`) |
 | `dev:client`   | Vite dev client with `/api` proxy                               |
 | `build`        | Build client (Vite) and server (esbuild bundle) into `dist/`    |
 | `start`        | Run the built server (`node dist/server/index.js`)              |
@@ -147,6 +154,10 @@ single-process.
 | `format`       | Prettier write                                                  |
 | `format:check` | Prettier check (CI gate)                                        |
 | `verify`       | Build, boot the real server on an ephemeral port, smoke-test it |
+
+`dev:server` uses Node's built-in watch mode with `tsx` loaded through
+`--import`, replacing the former `tsx watch` command that could not start its
+child under `concurrently` on Windows.
 
 ### Building
 
@@ -170,12 +181,14 @@ are covered by tests named with their invariant id; see
 
 ## CI
 
-Every push and pull request runs (`.github/workflows/ci.yml`):
-`format:check`, `lint`, `typecheck`, `test`, `build`, `verify`, and
-`npm audit --omit=dev --audit-level=high` (blocks on high/critical findings).
-`.github/workflows/codeql.yml` runs CodeQL analysis for JavaScript/TypeScript,
-and `.github/dependabot.yml` opens weekly, grouped dependency PRs (production
-vs development).
+On `ubuntu-latest`, every push and pull request runs
+(`.github/workflows/ci.yml`): `format:check`, `lint`, `typecheck`, `test`,
+`build`, `verify`, and `npm audit --omit=dev --audit-level=high` (blocks on
+high/critical findings). The Windows-specific `dev:server` watch path is not
+yet exercised by CI; see the post-phase verification addendum in
+[ARCHITECTURE.md](ARCHITECTURE.md). `.github/workflows/codeql.yml` runs CodeQL
+analysis for JavaScript/TypeScript, and `.github/dependabot.yml` opens weekly,
+grouped dependency PRs (production vs development).
 
 ## Data Storage
 
@@ -214,15 +227,20 @@ nothing writes to it yet. Storage arrives in Phase 3.
 
 ## Security
 
-- Passwords hashed with Argon2id
-- Session tokens hashed at rest (SHA-256)
-- CSRF protection on all state-changing routes
-- SSRF protection for provider endpoints
-- Content sniffing for file uploads
-- Strict CSP headers
-- Rate limiting on auth and generation endpoints
+Phase 1 currently provides canonical errors, strict request validation,
+loopback-only binding, and structured log redaction. The following features
+are **planned, not yet implemented**:
 
-See [Phase 12](.Phases/phase-12-security-hardening.md) for the complete security checklist.
+- Passwords hashed with Argon2id and session tokens hashed at rest (Phase 4)
+- CSRF protection on state-changing routes (Phase 4)
+- SSRF protection for provider endpoints (Phase 5)
+- Content sniffing for file uploads (Phase 11)
+- Strict CSP headers and security hardening (Phase 12)
+- Rate limiting on auth and generation endpoints (Phases 4 and 12)
+
+See [Phase 12](.Phases/phase-12-security-hardening.md) for the complete
+security-hardening checklist and the earlier phase prompts for their scoped
+security deliverables.
 
 ## License
 

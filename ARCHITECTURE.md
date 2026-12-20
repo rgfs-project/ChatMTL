@@ -78,10 +78,12 @@ Phase 1 enforcement points:
   Phase 1 codes `VALIDATION`, `NOT_FOUND`, `PAYLOAD_TOO_LARGE`, `INTERNAL`,
   plus the explicit `createErrorBody` DTO builder). `server/src/errors/app-error.ts`
   carries status/code/details; `server/src/middleware/error-handler.ts` maps
-  `AppError`, body-parser failures (malformed JSON → `VALIDATION`, oversized
-  body → `PAYLOAD_TOO_LARGE`), and any unhandled error → `INTERNAL` with no
-  internals exposed (logged server-side only). `server/src/middleware/not-found.ts`
-  returns the canonical 404. JSON body limit: 100kb (`server/src/app.ts`).
+  `AppError` and known body-parser failures explicitly: malformed JSON,
+  unsupported charset/content encoding, aborted bodies, and inconsistent body
+  lengths → `VALIDATION`; oversized bodies → `PAYLOAD_TOO_LARGE`. Unknown
+  errors and unrecognized HTTP statuses → logged `INTERNAL`, never a generic
+  400, with no internals exposed. `server/src/middleware/not-found.ts` returns
+  the canonical 404. JSON body limit: 100kb (`server/src/app.ts`).
 - **Request validation** — `server/src/validation.ts`: `strictObject()`
   (Zod strict objects reject unknown fields) + `validateBody()` middleware;
   validated data replaces `req.body`. Failure details list field paths and
@@ -202,3 +204,36 @@ Phase reports are delivered at the end of each phase and stored in the git histo
   Dependabot, `npm audit` gate.
 - All quality gates passed; `phase-1` tag created. Full report in the phase
   commit history and session transcript.
+
+### Post-phase review bugfix addendum
+
+- The health UI now keeps polite status and assertive alert containers mounted
+  while only their content changes. Network, HTTP, and malformed-response
+  failures have distinct, safe recovery copy. The pre-paint script honors
+  stored light/dark/system theme preferences, meta text uses the sans stack without a margin
+  `!important`, and contrast tests cover all text/surface token pairs plus
+  focus indicators.
+- At `c79e951`, `dev:server` changed from `tsx watch` to
+  `node --watch --import tsx`. That commit's record reports manual Windows
+  verification in direct and `concurrently` contexts, including proxy and
+  reload behavior; README now describes the actual command. The automated
+  `verify` script still exercises only the built production entry point.
+- A `dev:server` smoke leg and Windows CI job remain deferred. Node core cannot
+  guarantee Windows process-tree cleanup through the npm/cmd/watch chain:
+  `taskkill /T /F` is best-effort if an intermediate exits, so adding the check
+  could orphan processes. Graceful signal assertions remain POSIX-only; no
+  real POSIX-signal behavior is claimed on Windows. Real screen-reader
+  behavior also remains unverified.
+
+### Specification discrepancies (left for specification owners)
+
+- Contracts §8 registers INV-01 through INV-28, while `VIBE.md` and the
+  invariant table above mention INV-29 through INV-31. Phase 4 also uses
+  INV-29 and `RATE_LIMITED`, although the contracts introduce that code in
+  Phase 12 and do not register INV-29.
+- `PLAN.md` describes 14 core phases plus five proposed extensions, but
+  `.Phases/` contains 17 phase prompts. README now reflects the actual prompt
+  inventory; `PLAN.md` was inspected and not silently rewritten.
+- Contracts §3.4 defines only four conversation block types for
+  `formatVersion: 1`, while the Phase 16 and Phase 17 prompts require a `tool`
+  block. No format or authoritative contract was changed in this bugfix.
