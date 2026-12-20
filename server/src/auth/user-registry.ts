@@ -390,7 +390,7 @@ export class UserRegistry {
     const record = await this.readRecord(userId);
     if (record === null || record.status !== 'active') throw AppError.unauthenticated();
     if (!(await this.passwordHasher.verify(record.passwordHash, currentPassword))) {
-      throw AppError.unauthenticated('Current password is incorrect');
+      throw AppError.forbidden('Current password is incorrect');
     }
     const previous = publicUser(record);
     const next: UserRecord = {

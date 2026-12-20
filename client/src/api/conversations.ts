@@ -2,6 +2,7 @@ import type { ApiErrorBody } from '@shared/errors';
 import type { ConversationDetail, ConversationListResponse } from '@shared/conversation';
 import { isConversationDetail, isConversationListResponse } from '@shared/conversation-guards';
 
+import { apiFetch } from './fetch';
 import { isAbortError } from './health';
 import {
   GenerationHttpError,
@@ -36,7 +37,7 @@ async function errorFromResponse(response: Response): Promise<GenerationHttpErro
 
 async function request(url: string, init: RequestInit, signal?: AbortSignal): Promise<Response> {
   try {
-    return await fetch(url, { ...init, signal });
+    return await apiFetch(url, { ...init, signal });
   } catch (error) {
     if (isAbortError(error)) throw error;
     throw new GenerationNetworkError();

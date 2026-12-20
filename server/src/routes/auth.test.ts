@@ -281,7 +281,7 @@ describe('authentication routes', () => {
       .post('/api/auth/password')
       .set('X-CSRF-Token', before.body.csrfToken)
       .send({ currentPassword: 'wrong', newPassword: 'new-password' })
-      .expect(401);
+      .expect(403);
     const changed = await first
       .post('/api/auth/password')
       .set('X-CSRF-Token', before.body.csrfToken)
@@ -360,9 +360,9 @@ describe('authentication routes', () => {
         .post('/api/auth/password')
         .set('X-CSRF-Token', loggedIn.body.csrfToken)
         .send({ currentPassword, newPassword: 'new-password' });
-    await change('wrong').expect(401);
-    await change('wrong').expect(401);
-    await change('wrong').expect(401);
+    await change('wrong').expect(403);
+    await change('wrong').expect(403);
+    await change('wrong').expect(403);
     const limited = await change('old-password').expect(429);
     expect(limited.body.error.code).toBe(ErrorCode.RATE_LIMITED);
     expect(limited.headers['retry-after']).toBe('3600');

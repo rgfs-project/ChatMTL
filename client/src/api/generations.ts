@@ -13,6 +13,7 @@ import {
   type PersistentGenerationCreated,
 } from '@shared/generation';
 
+import { apiFetch } from './fetch';
 import { isAbortError } from './health';
 
 export class GenerationHttpError extends Error {
@@ -75,7 +76,7 @@ async function responseJson(response: Response): Promise<unknown> {
 
 async function fetchJson(url: string, init: RequestInit, signal?: AbortSignal): Promise<Response> {
   try {
-    return await fetch(url, { ...init, signal });
+    return await apiFetch(url, { ...init, signal });
   } catch (error) {
     if (isAbortError(error)) throw error;
     throw new GenerationNetworkError();

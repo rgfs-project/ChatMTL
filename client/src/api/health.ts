@@ -1,6 +1,8 @@
 import type { ApiErrorBody } from '@shared/errors';
 import { isHealthResponse, type HealthResponse } from '@shared/health';
 
+import { apiFetch } from './fetch';
+
 /** Works across browser/jsdom realms where DOMException may not extend Error. */
 export function isAbortError(error: unknown): boolean {
   return (
@@ -45,7 +47,7 @@ export class HealthResponseError extends Error {
 export async function fetchHealth(signal?: AbortSignal): Promise<HealthResponse> {
   let response: Response;
   try {
-    response = await fetch('/api/health', {
+    response = await apiFetch('/api/health', {
       signal,
       headers: { Accept: 'application/json' },
     });
