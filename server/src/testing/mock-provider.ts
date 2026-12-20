@@ -20,6 +20,8 @@ export interface MockProviderOptions {
   models?: readonly string[];
   onStream?: MockStreamHandler;
   onModels?: (request: MockProviderRequest, response: ServerResponse) => void;
+  /** Optional handler for any other path (e.g. /props, /tokenize); defaults to a 404 JSON response. */
+  onOther?: MockStreamHandler;
 }
 
 export interface RunningMockProvider {
@@ -163,6 +165,11 @@ export async function startMockProvider(
 
       if (incoming.method === 'POST' && incoming.url === '/v1/chat/completions') {
         await onStream(request, response);
+        return;
+      }
+
+      if (options.onOther !== undefined) {
+        await options.onOther(request, response);
         return;
       }
 

@@ -354,12 +354,26 @@ async function probeProps(settings: ProviderSettings): Promise<Observation> {
       `HTTP ${result.response.status} observed but ${bodyReadFailure(result)}; context discovery UNVERIFIED`,
     );
   }
+  const shape = cleanDetail(safeShape(payload.value));
+  if (!result.response.ok) {
+    // A negative HTTP response is recorded as negative evidence only; it is
+    // never verified context discovery.
+    return unverified(
+      `HTTP ${result.response.status}; negative evidence only (the endpoint did not serve props): sanitized shape ${shape}; context discovery UNVERIFIED`,
+    );
+  }
   const nCtx =
     typeof payload.value === 'object' && payload.value !== null && 'n_ctx' in payload.value
       ? (payload.value as { n_ctx?: unknown }).n_ctx
       : undefined;
+  if (typeof nCtx !== 'number' || !Number.isFinite(nCtx)) {
+    // HTTP success without the expected n_ctx field is not a context discovery.
+    return unverified(
+      `HTTP ${result.response.status}; n_ctx not discovered in sanitized shape ${shape}; context discovery UNVERIFIED`,
+    );
+  }
   return verified(
-    `HTTP ${result.response.status}; n_ctx ${typeof nCtx === 'number' ? `number (${nCtx})` : 'not discovered'}; sanitized shape ${cleanDetail(safeShape(payload.value))}`,
+    `HTTP ${result.response.status}; n_ctx number (${nCtx}); sanitized shape ${shape}`,
   );
 }
 
@@ -376,8 +390,27 @@ async function probeTokenize(settings: ProviderSettings, path: string): Promise<
       `HTTP ${result.response.status} observed but ${bodyReadFailure(result)}; endpoint shape UNVERIFIED`,
     );
   }
+  const shape = cleanDetail(safeShape(payload.value));
+  if (!result.response.ok) {
+    // A negative HTTP response (e.g. 404) is recorded as negative evidence
+    // only; it is never verified tokenize availability.
+    return unverified(
+      `HTTP ${result.response.status}; negative evidence only (no tokenize endpoint at ${path}): sanitized shape ${shape}; tokenize availability UNVERIFIED`,
+    );
+  }
+  // Expected llama.cpp shape: an object with a tokens array. Any other 200
+  // payload is not evidence of tokenize availability.
+  const tokens =
+    typeof payload.value === 'object' && payload.value !== null && 'tokens' in payload.value
+      ? (payload.value as { tokens?: unknown }).tokens
+      : undefined;
+  if (!Array.isArray(tokens)) {
+    return unverified(
+      `HTTP ${result.response.status}; unexpected payload shape ${shape}; expected an object with a tokens array; tokenize availability UNVERIFIED`,
+    );
+  }
   return verified(
-    `HTTP ${result.response.status}; content-type ${sanitizeNoteField(result.response.headers.get('content-type') ?? 'unknown', 80)}; sanitized shape ${cleanDetail(safeShape(payload.value))}`,
+    `HTTP ${result.response.status}; content-type ${sanitizeNoteField(result.response.headers.get('content-type') ?? 'unknown', 80)}; tokens array observed (${tokens.length} entries); sanitized shape ${shape}`,
   );
 }
 
@@ -615,11 +648,6 @@ export async function probeStream(
           break;
         }
         buffer += decoder.decode(chunk.value, { stream: true });
-        if (buffer.length > MAX_PROBE_EVENT_BYTES) {
-          facts.truncated = true;
-          stopped = true;
-          break;
-        }
         let newlineIndex: number;
         while ((newlineIndex = buffer.indexOf('\n')) >= 0) {
           const line = buffer.slice(0, newlineIndex);
@@ -628,6 +656,17 @@ export async function probeStream(
           // Stop immediately at the terminal chunk or bound, even when later
           // lines share the same network buffer.
           if (stopped || done) break;
+        }
+        // Bounds apply only to unparsed leftover data, after complete events
+        // (especially the terminal chunk) have been handled: a single
+        // coalesced read whose valid terminal event is followed by enough late
+        // lines to exceed the cap is honored, and every later byte in that
+        // read is ignored. Oversized individual events still fail via the
+        // per-event bound in consumeLine, and an unbounded leftover (no
+        // newline) still fails here.
+        if (!stopped && !done && buffer.length > MAX_PROBE_EVENT_BYTES) {
+          facts.truncated = true;
+          stopped = true;
         }
       }
     } catch {

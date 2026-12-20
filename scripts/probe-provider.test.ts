@@ -556,4 +556,181 @@ describe('probe-provider truthfulness', () => {
     expect(result.finish.status).toBe('UNVERIFIED');
     expect(result.facts.timedOut || result.facts.truncated).toBe(true);
   });
+
+  /**
+   * Runs `run` with global fetch replaced by an upstream that answers with ONE
+   * coalesced read (a single enqueued chunk) and then holds the stream open,
+   * so buffer-bound behavior is deterministic instead of depending on TCP
+   * segmentation. `onCancel` fires only if the probe cancels the reader.
+   */
+  async function withSingleReadUpstream(
+    chunk: Uint8Array,
+    onCancel: () => void,
+    run: () => Promise<void>,
+  ): Promise<void> {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(chunk);
+        // Held open: only client-side cancellation can close it.
+      },
+      cancel: onCancel,
+    });
+    const original = globalThis.fetch;
+    globalThis.fetch = (() =>
+      Promise.resolve(
+        new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }),
+      )) as typeof fetch;
+    try {
+      await run();
+    } finally {
+      globalThis.fetch = original;
+    }
+  }
+
+  it('honors a terminal chunk coalesced with oversized late lines in a single read', async () => {
+    // One read holds a valid terminal chunk followed by >1MB of late lines.
+    // The terminal event must be honored and every later byte ignored,
+    // instead of the whole read being rejected by the buffer bound first.
+    let upstreamCancelled = false;
+    const terminal = `data: ${JSON.stringify(chatChunk({ content: 'final' }, 'stop'))}\n\n`;
+    const lateLine = `data: ${JSON.stringify(chatChunk({ content: 'LATE', reasoning_content: 'late' }, 'length'))}\n\n`;
+    const giant = new TextEncoder().encode(
+      terminal + lateLine.repeat(Math.ceil(1_100_000 / lateLine.length)),
+    );
+    await withSingleReadUpstream(
+      giant,
+      () => {
+        upstreamCancelled = true;
+      },
+      async () => {
+        const result = await probeStream(settings('http://127.0.0.1:9', 5_000), 'mock-model');
+        expect(result.facts.cleanFinish).toBe(true);
+        expect(result.facts.timedOut).toBe(false);
+        expect(result.facts.truncated).toBe(false);
+        expect(result.facts.finishes).toEqual(['stop']);
+        expect(result.facts.sawReasoning).toBe(false);
+        expect(result.finish.status).toBe('verified');
+        expect(result.finish.detail).toContain('stop');
+        expect(result.finish.detail).not.toContain('length');
+      },
+    );
+    expect(upstreamCancelled).toBe(true);
+  });
+
+  it('still truncates an oversized unparsed leftover with no earlier terminal event', async () => {
+    // One read of >1MB with no newline: nothing is parsed, so the leftover
+    // bound must still fail safely and close the upstream.
+    let upstreamCancelled = false;
+    const giant = new TextEncoder().encode(`data: ${'x'.repeat(1_100_000)}`);
+    await withSingleReadUpstream(
+      giant,
+      () => {
+        upstreamCancelled = true;
+      },
+      async () => {
+        const result = await probeStream(settings('http://127.0.0.1:9', 5_000), 'mock-model');
+        expect(result.facts.truncated).toBe(true);
+        expect(result.facts.cleanFinish).toBe(false);
+        expect(result.chunkShape.status).toBe('UNVERIFIED');
+        expect(result.finish.status).toBe('UNVERIFIED');
+      },
+    );
+    expect(upstreamCancelled).toBe(true);
+  });
+
+  it('still truncates an oversized complete event with no earlier terminal event', async () => {
+    // One read holding a single >1MB data event (newline-terminated) and no
+    // terminal: the per-event bound must still fail safely.
+    let upstreamCancelled = false;
+    const giant = new TextEncoder().encode(`data: ${'x'.repeat(1_100_000)}\n\n`);
+    await withSingleReadUpstream(
+      giant,
+      () => {
+        upstreamCancelled = true;
+      },
+      async () => {
+        const result = await probeStream(settings('http://127.0.0.1:9', 5_000), 'mock-model');
+        expect(result.facts.truncated).toBe(true);
+        expect(result.facts.cleanFinish).toBe(false);
+        expect(result.chunkShape.status).toBe('UNVERIFIED');
+        expect(result.finish.status).toBe('UNVERIFIED');
+      },
+    );
+    expect(upstreamCancelled).toBe(true);
+  });
+
+  it('records default-fixture 404 JSON as negative evidence, not verified availability', async () => {
+    // The default fixture answers /props and /tokenize with 404 JSON; that is
+    // negative evidence only and must never read as verified availability.
+    mock = await startMockProvider();
+    const observations = await liveObservations(settings(mock.baseUrl));
+
+    const props = observations['Context length discovery (/props and router mode)'];
+    expect(props?.status).toBe('UNVERIFIED');
+    expect(props?.detail).toContain('HTTP 404');
+    expect(props?.detail).toContain('negative evidence');
+
+    const tokenize = observations['Tokenize endpoint availability'];
+    expect(tokenize?.status).toBe('UNVERIFIED');
+    expect(tokenize?.detail).toContain('HTTP 404');
+    expect(tokenize?.detail).toContain('negative evidence');
+  });
+
+  it('keeps availability UNVERIFIED for wrong-shape 200 responses', async () => {
+    mock = await startMockProvider({
+      onOther: (_request, response) => {
+        response.writeHead(200, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({ unexpected: true }));
+      },
+    });
+    const observations = await liveObservations(settings(mock.baseUrl));
+
+    const props = observations['Context length discovery (/props and router mode)'];
+    expect(props?.status).toBe('UNVERIFIED');
+    expect(props?.detail).toContain('n_ctx not discovered');
+
+    const tokenize = observations['Tokenize endpoint availability'];
+    expect(tokenize?.status).toBe('UNVERIFIED');
+    expect(tokenize?.detail).toContain('expected an object with a tokens array');
+  });
+
+  it('keeps availability UNVERIFIED when the body exceeds the probe read bound', async () => {
+    mock = await startMockProvider({
+      onOther: (_request, response) => {
+        response.writeHead(200, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({ n_ctx: 4_096, padding: 'x'.repeat(300_000) }));
+      },
+    });
+    const observations = await liveObservations(settings(mock.baseUrl));
+
+    const props = observations['Context length discovery (/props and router mode)'];
+    expect(props?.status).toBe('UNVERIFIED');
+    expect(props?.detail).toContain('exceeded the probe read bound');
+
+    const tokenize = observations['Tokenize endpoint availability'];
+    expect(tokenize?.status).toBe('UNVERIFIED');
+    expect(tokenize?.detail).toContain('exceeded the probe read bound');
+  });
+
+  it('verifies availability only for HTTP success with the expected payload shape', async () => {
+    mock = await startMockProvider({
+      onOther: (request, response) => {
+        response.writeHead(200, { 'Content-Type': 'application/json' });
+        if (request.url === '/props') {
+          response.end(JSON.stringify({ n_ctx: 4_096, n_batch: 512 }));
+          return;
+        }
+        response.end(JSON.stringify({ tokens: [1, 2, 3] }));
+      },
+    });
+    const observations = await liveObservations(settings(mock.baseUrl));
+
+    const props = observations['Context length discovery (/props and router mode)'];
+    expect(props?.status).toBe('verified');
+    expect(props?.detail).toContain('n_ctx number (4096)');
+
+    const tokenize = observations['Tokenize endpoint availability'];
+    expect(tokenize?.status).toBe('verified');
+    expect(tokenize?.detail).toContain('tokens array observed (3 entries)');
+  });
 });
