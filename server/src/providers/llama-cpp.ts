@@ -5,8 +5,17 @@ import { MAX_TIMER_MS, type ProviderSettings } from '../config';
 import { ProviderCancelledError, ProviderError, normalizeProviderError } from './errors';
 import type { Provider, ProviderChatRequest, ProviderStreamCallbacks } from './types';
 
+/**
+ * Hard bound (in UTF-8 wire bytes) for one parsing batch of complete SSE
+ * lines, one buffered data event, and the unparsed leftover buffer.
+ */
 const MAX_PROVIDER_EVENT_BYTES = 1_000_000;
 const MAX_MODELS_RESPONSE_BYTES = 1_000_000;
+
+/** UTF-8 wire-byte length: bounds count transmitted bytes, not UTF-16 code units. */
+function wireBytes(value: string): number {
+  return Buffer.byteLength(value, 'utf8');
+}
 
 export interface LlamaCppProviderOptions {
   baseUrl: string;
@@ -202,6 +211,10 @@ async function consumeProviderSse(
   let dataLines: string[] = [];
   let dataSize = 0;
   let stopped = false;
+  // Wire bytes of complete lines parsed in the current batch (reset per
+  // consumeBuffer call). Every complete line counts before it is handled or
+  // discarded; only bytes after an already honored terminal event are exempt.
+  let parsedBytes = 0;
 
   const dispatch = (): boolean => {
     if (dataLines.length === 0) return false;
@@ -212,6 +225,15 @@ async function consumeProviderSse(
   };
 
   const consumeLine = (line: string): boolean => {
+    // Account every complete line BEFORE handling or discarding it —
+    // comments, event:/id:/retry:/unknown fields, and blank separators
+    // included — so an oversized non-data line cannot bypass the cap, and a
+    // later valid terminal cannot retroactively clean an earlier oversized
+    // line. All accounting is in UTF-8 wire bytes (+1 for the newline).
+    parsedBytes += wireBytes(line) + 1;
+    if (parsedBytes > MAX_PROVIDER_EVENT_BYTES) {
+      throw new ProviderError(ErrorCode.PROVIDER_ERROR);
+    }
     const normalized = line.endsWith('\r') ? line.slice(0, -1) : line;
     if (normalized === '') return dispatch();
     if (normalized.startsWith(':')) return false;
@@ -219,7 +241,7 @@ async function consumeProviderSse(
       let value = normalized.slice(5);
       if (value.startsWith(' ')) value = value.slice(1);
       dataLines.push(value);
-      dataSize += value.length + 1;
+      dataSize += wireBytes(value) + 1;
       if (dataSize > MAX_PROVIDER_EVENT_BYTES) {
         throw new ProviderError(ErrorCode.PROVIDER_ERROR);
       }
@@ -228,6 +250,10 @@ async function consumeProviderSse(
   };
 
   const consumeBuffer = (final = false): boolean => {
+    // One parsing batch per call: the counter resets per batch so endless
+    // valid chunks stay bounded by the request deadline rather than by a
+    // cumulative byte cap.
+    parsedBytes = 0;
     let newlineIndex: number;
     while ((newlineIndex = buffer.indexOf('\n')) >= 0) {
       const line = buffer.slice(0, newlineIndex);
@@ -256,14 +282,17 @@ async function consumeProviderSse(
       buffer += decoder.decode(result.value, { stream: true });
       // Complete events are parsed incrementally first; the byte bound applies
       // only to the unparsed leftover. A single coalesced read whose valid
-      // terminal event is followed by enough late lines to exceed the cap is
-      // honored (reading stops at the terminal event and every later byte in
-      // the read is ignored) instead of being rejected before the terminal
-      // event is seen. Oversized individual events still fail via the
-      // per-event data bound in consumeLine, and an unbounded leftover (no
-      // newline) still fails here.
+      // terminal event is followed by oversized late lines is honored (reading
+      // stops at the terminal event and every later byte in the read is
+      // ignored) instead of being rejected before the terminal event is seen.
+      // Every complete line counts toward the per-batch bound in consumeLine
+      // before it is handled or discarded, so oversized comments and other
+      // non-data fields cannot bypass the cap; oversized individual data
+      // events still fail via the per-event data bound, and an unbounded
+      // leftover (no newline) still fails here. All accounting is in UTF-8
+      // wire bytes.
       stopped = consumeBuffer();
-      if (!stopped && buffer.length > MAX_PROVIDER_EVENT_BYTES) {
+      if (!stopped && wireBytes(buffer) > MAX_PROVIDER_EVENT_BYTES) {
         throw new ProviderError(ErrorCode.PROVIDER_ERROR);
       }
     }

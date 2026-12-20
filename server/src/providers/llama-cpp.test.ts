@@ -613,4 +613,73 @@ describe('LlamaCppProvider', () => {
     });
     expect(upstreamCancelled).toBe(true);
   });
+
+  it('rejects an oversized comment line even when a valid terminal follows in the same read', async () => {
+    // Every complete line counts toward the bound before it is discarded: an
+    // oversized comment cannot bypass the cap, and the later valid terminal
+    // cannot retroactively make the stream clean.
+    let upstreamCancelled = false;
+    const comment = `:${'x'.repeat(1_100_000)}\n\n`;
+    const terminal = `data: ${JSON.stringify(chatChunk({ content: 'final' }, 'stop'))}\n\n`;
+    const giant = new TextEncoder().encode(comment + terminal);
+    const injected = singleReadProvider(giant, () => {
+      upstreamCancelled = true;
+    });
+    const { request, callbacks } = streamRequest('oversized-comment');
+
+    await expect(injected.streamChat(request, callbacks)).rejects.toMatchObject({
+      code: ErrorCode.PROVIDER_ERROR,
+    });
+    expect(upstreamCancelled).toBe(true);
+  });
+
+  it('rejects an oversized non-data field even when a valid terminal follows in the same read', async () => {
+    let upstreamCancelled = false;
+    const field = `event: ${'x'.repeat(1_100_000)}\n\n`;
+    const terminal = `data: ${JSON.stringify(chatChunk({ content: 'final' }, 'stop'))}\n\n`;
+    const giant = new TextEncoder().encode(field + terminal);
+    const injected = singleReadProvider(giant, () => {
+      upstreamCancelled = true;
+    });
+    const { request, callbacks } = streamRequest('oversized-field');
+
+    await expect(injected.streamChat(request, callbacks)).rejects.toMatchObject({
+      code: ErrorCode.PROVIDER_ERROR,
+    });
+    expect(upstreamCancelled).toBe(true);
+  });
+
+  it('enforces the cap in UTF-8 wire bytes for multibyte complete lines and data payloads', async () => {
+    // 400k € characters are 400k UTF-16 code units but ~1.2MB of wire bytes:
+    // under UTF-16 accounting this line would pass the 1MB cap.
+    let upstreamCancelled = false;
+    const line = `data: ${JSON.stringify(chatChunk({ content: '€'.repeat(400_000) }))}\n\n`;
+    const terminal = `data: ${JSON.stringify(chatChunk({}, 'stop'))}\n\n`;
+    const giant = new TextEncoder().encode(line + terminal);
+    const injected = singleReadProvider(giant, () => {
+      upstreamCancelled = true;
+    });
+    const { request, callbacks } = streamRequest('multibyte-line');
+
+    await expect(injected.streamChat(request, callbacks)).rejects.toMatchObject({
+      code: ErrorCode.PROVIDER_ERROR,
+    });
+    expect(upstreamCancelled).toBe(true);
+  });
+
+  it('enforces the leftover cap in UTF-8 wire bytes for multibyte content', async () => {
+    // 400k € with no newline: ~1.2MB of wire bytes left unparsed (400k units
+    // under UTF-16 accounting, which would not trip the cap).
+    let upstreamCancelled = false;
+    const giant = new TextEncoder().encode(`data: ${'€'.repeat(400_000)}`);
+    const injected = singleReadProvider(giant, () => {
+      upstreamCancelled = true;
+    });
+    const { request, callbacks } = streamRequest('multibyte-leftover');
+
+    await expect(injected.streamChat(request, callbacks)).rejects.toMatchObject({
+      code: ErrorCode.PROVIDER_ERROR,
+    });
+    expect(upstreamCancelled).toBe(true);
+  });
 });
