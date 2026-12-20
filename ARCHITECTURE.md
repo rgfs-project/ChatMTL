@@ -182,20 +182,33 @@ States: `pending → streaming → (completed | cancelled | failed | timed_out)`
   continuation (restore, send, fatal-stream verification) verifies the epoch
   and the active id before any state or stream transition, so a stale response
   never overwrites newer client state. (Broader INV-23 work remains Phase 8.)
+- Stream observation requires EventSource-instance ownership, not just a
+  generation-id match: after a same-id Reconnect, the replaced source's events
+  are rejected. A separate stream-operation epoch (`streamOperationRef`) is
+  incremented on every connect/cancel/unmount and aborts any in-flight
+  fatal-verification GET, so a stale verification cannot overwrite newer
+  snapshots (including resurrecting STREAMING after CANCELLED).
 - SSE errors are split by `EventSource.readyState`: `CONNECTING` is transient
   (the browser reconnects itself; observation only, never cancel) and `CLOSED`
   is fatal — the record is verified with `GET /:id`; a 404 forgets the stored
   id, marks the stale assistant message failed, and restores a usable composer
-  state instead of reconnecting forever.
-- A failed send POST marks the user message not-sent, excludes it from later
-  request history, and requires explicit retry (the draft returns to the
-  composer); oversized drafts are never auto-resent.
+  state instead of reconnecting forever. A non-404 verification failure shows
+  an explicit "Stream closed. Generation status unknown" status rather than
+  claiming the generation is streaming.
+- Send outcomes are distinguished: an HTTP error status is a definite
+  rejection ("Not sent", one-click retry); a lost or invalid response is
+  "Send unconfirmed" — the server may have accepted the generation, so retry
+  requires a second informed confirmation click. Both are excluded from later
+  request history; oversized drafts are never auto-resent. No idempotency
+  system is invented ahead of the spec.
 - The composer stays editable while a generation runs — submission is guarded
   in `submit()` rather than by disabling the focused textarea, so Enter never
-  drops focus (DESIGN §5: "can you type yet?"). Initial restoring is distinct
-  from no active generation; transient restore/model failures offer direct
-  retry with model-specific copy; errors announce through the assertive live
-  region and status through the polite one.
+  drops focus (DESIGN §5: "can you type yet?"). Send/Cancel/Reconnect use
+  `aria-disabled` with the same action guards instead of `disabled`, so
+  keyboard focus is not dropped when their state changes. Initial restoring
+  is distinct from no active generation; transient restore/model failures
+  offer direct retry with model-specific copy; errors announce through the
+  assertive live region and status through the polite one.
 
 See contracts §4 and Phase 2/6 prompts.
 
@@ -231,28 +244,41 @@ See contracts §6 and Phase 4 prompt.
   explicit DTOs. Every generation revalidates its required model against the
   discovered list; unknown ids produce `MODEL_NOT_FOUND` before chat starts.
 - Content and `reasoning_content` deltas take separate callbacks and remain
-  separate in state, SSE events, snapshots, and the UI. Final usage/timings
-  metadata is accepted but never forwarded as message content. Reading stops
-  at the terminal chunk (`finish_reason`) or `[DONE]`: the terminal chunk's own
-  delta is delivered, late chunks cannot alter content, and a server that holds
-  the stream open after finishing cannot turn a clean finish into a timeout.
-  Malformed JSON, invalid chunk shapes/content types, upstream HTTP errors,
-  network failures, and deadlines normalize to safe provider categories without
-  upstream bodies; exceptional exits cancel the upstream reader and abort the
-  request while preserving the original error category. `/v1/models` JSON reads
-  and SSE event buffers are byte-bounded.
+  separate in state, SSE events, snapshots, and the UI. Usage/timings-only
+  metadata chunks (no `choices`, or empty `choices` with `usage`/`timings`)
+  are accepted before the terminal chunk and never forwarded as message
+  content. Reading stops at the terminal chunk (`finish_reason`) or `[DONE]`:
+  the terminal chunk's own delta is delivered, and anything after it —
+  including metadata and late deltas — is never read, so late chunks cannot
+  alter content and a server that holds the stream open after finishing
+  cannot turn a clean finish into a timeout. `[DONE]` without any
+  `finish_reason` also completes cleanly. Malformed JSON, invalid chunk
+  shapes/content types, upstream HTTP errors, network failures, and deadlines
+  normalize to safe provider categories without upstream bodies; exceptional
+  exits cancel the upstream reader and abort the request while preserving the
+  original error category. The deadline stays active through body
+  consumption: a timeout while reading the `/v1/models` body maps to
+  `PROVIDER_TIMEOUT` (504), not `PROVIDER_ERROR`. `/v1/models` JSON reads and
+  SSE event buffers are byte-bounded.
 - `scripts/probe-provider.ts` is gated on `LLAMA_BASE_URL` and writes only
   sanitized shapes/status/metadata to `docs/provider-notes.md`. Every note
-  status is derived from actual sub-probes and `sawChunk`: closed ports, empty
-  200 streams, and streams that never finish yield **UNVERIFIED**, never
-  guessed "verified" notes. Every discovered model is exercised when multiple
-  exist, with sanitized per-model observations; anything unobserved stays
+  status is derived from actual sub-probes: closed ports, empty 200 streams,
+  and partial streams (timeout, buffer bound, or EOF without a terminal
+  chunk/`[DONE]`) yield **UNVERIFIED**, never guessed "verified" notes;
+  stream behavior rows are verified only for cleanly completed streams, JSON
+  probes require a successfully read payload, and request deadlines stay
+  active through body consumption. Every discovered model is exercised when
+  multiple exist and the principal rows aggregate every model's
+  chunk/finish/usage/reasoning evidence rather than collapsing to the first
+  model; partial models do not count as exercised; anything unobserved stays
   **UNVERIFIED**. All upstream-derived note fields (including `finish_reason`)
-  are sanitized (control characters removed, length bounded, Markdown/table
-  metacharacters escaped) and all probe reads are byte-bounded. With no live
-  endpoint configured, every live observation is **UNVERIFIED**. The
-  deterministic in-process HTTP fixture is explicitly test-double evidence,
-  not proof of live chunk, reasoning, context, tokenize, auth, or router
+  are sanitized (control characters removed, length bounded, HTML entities
+  and Markdown/table metacharacters escaped); distinct finish reasons, listed
+  models, and total detail length are capped with truncation reporting; and
+  all probe reads are byte-bounded. With no live endpoint configured, every
+  live observation is **UNVERIFIED**. The deterministic in-process HTTP
+  fixture is explicitly test-double evidence, not proof of live chunk,
+  reasoning, context, tokenize, auth, or router
   behavior. Phase 3 must use the verified live findings or conservative
   documented fallbacks rather than guessing.
 - Model key remains `(providerId, modelId)` for the Phase 5 multi-provider
@@ -449,6 +475,35 @@ Phase reports are delivered at the end of each phase and stored in the git histo
   registered below with a **Before Phase 6** deadline; no rename was chosen
   unilaterally. No live llama.cpp endpoint was configured; live provider
   behavior remains UNVERIFIED.
+
+### Phase 2 second-review addendum (async and probe gaps)
+
+- **Client async ownership**: EventSource-instance ownership (not just id
+  match) rejects replaced-source events after same-id Reconnect;
+  fatal-verification GETs are aborted and fenced by a stream-operation epoch
+  on connect/cancel/unmount; non-404 verification failure shows an explicit
+  status-unknown line. Tests cover old-source events, old-GET fencing by
+  Cancel and Reconnect, unmount abort, and network-failure status.
+- **Send outcome ambiguity**: definite HTTP rejections keep one-click retry;
+  lost/invalid responses are "Send unconfirmed" with informed two-click
+  confirmation. Lost-response and invalid-202 tests added; 500/413 recovery
+  preserved.
+- **Button focus**: Send/Cancel/Reconnect use `aria-disabled` with action
+  guards; jsdom attribute/guard tests plus real-Chromium keyboard activation
+  tests.
+- **Probe evidence rules**: verified requires clean stream completion and
+  successful payload reads; principal rows aggregate every model's evidence;
+  partial models are not exercised; deadlines cover body consumption; finish
+  reasons/models/detail length are capped with truncation reporting;
+  HTML metacharacters are entity-escaped and the final formatted document is
+  tested against injection.
+- **Verification determinism**: route-test streams are gated on the observed
+  initial snapshot; all terminal counts read through EOF with an overall
+  watchdog; composition tests assert every config mapping observably (no
+  swapped wiring found).
+- **Provider categories/coverage**: `/v1/models` body-stall timeouts map to
+  `PROVIDER_TIMEOUT`; metadata-before-terminal, `[DONE]`-without-finish, and
+  post-terminal-metadata branches are tested.
 
 ### Specification discrepancies (left for specification owners)
 

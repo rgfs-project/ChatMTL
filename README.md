@@ -186,12 +186,16 @@ oldest is cancelled through the same guarded transition before eviction.
 
 The minimal UI keeps the model selector and composer keyboard accessible,
 uses a separate collapsed reasoning `<details>` area, provides Send/Cancel/
-Reconnect buttons with 44px minimum targets, and exposes polite status and
-assertive error live regions. The composer stays editable while a generation
-runs (submission is guarded, so Enter keeps focus); a failed send is marked
-not-sent, excluded from later history, and retried explicitly; a fatally closed
-stream (e.g. HTTP 404 for an evicted generation) is verified and forgotten
-instead of reconnecting forever; transient restore/model failures offer direct
+Reconnect buttons with 44px minimum targets (aria-disabled with action guards,
+so keyboard focus is never dropped), and exposes polite status and assertive
+error live regions. The composer stays editable while a generation runs
+(submission is guarded, so Enter keeps focus); a definitively rejected send is
+marked not-sent and retried in one click, while a lost/invalid response is
+marked send-unconfirmed and requires an informed confirmation before retry
+(the server may have accepted it); both are excluded from later history. A
+fatally closed stream (e.g. HTTP 404 for an evicted generation) is verified
+and forgotten instead of reconnecting forever, and a failed verification shows
+an explicit status-unknown line; transient restore/model failures offer direct
 retry with model-specific copy. It uses the existing flat tokens and reduced-
 motion rule; Phase 2 adds no shimmer or auto-scroll animation. Built-client
 Chromium flows were exercised with preinstalled external Playwright (generate,
