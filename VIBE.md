@@ -56,7 +56,7 @@ Conversations use `formatVersion: 1` Markdown with:
 
 - YAML front matter (exactly 4 keys: `formatVersion`, `title`, `createdAt`, `updatedAt`)
 - HTML comment delimiters for messages: `<!-- cc:user id=... -->`
-- Four block types: `system`, `user`, `reasoning`, `assistant`
+- Five block types: `system`, `user`, `reasoning`, `assistant`, `tool` (grammar defined in contracts §3.4 and ADR-0001)
 
 See contracts §3 for the complete specification. The format is frozen once Phase 3 ships.
 

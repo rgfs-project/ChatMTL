@@ -20,7 +20,7 @@ Replace `LOCAL_USER_ID` with real authentication, server-side sessions, per-user
 ### Sessions
 
 - Implementation per contracts §6: hashed token at rest, cookie flags, absolute + idle expiry (`SESSION_ABSOLUTE_TTL`, `SESSION_IDLE_TTL`), rotation on login and privilege change, server-side logout.
-- The user record is loaded on every authenticated request. A session for a missing or disabled user is invalid. Role changes take effect immediately, not at next login.
+- The user record is loaded on every authenticated request. A session for a missing or disabled user is invalid. Role changes take effect immediately, not at next login. Disabling requests cancellation through the existing Phase 4 in-memory guarded terminal transition; the first guarded terminal outcome wins under the current phase rule (Phase 6 later introduces durable `commitPending` entry with its mandatory checkpoint as the winner): the open SSE stream receives the actual final event once (normally `cancelled` after a valid partial commit, `completed` if completion already won, or `failed` with conflict metadata) and closes; subsequent requests return `401` after revocation, never a cross-user-style `404` (contracts §6; Phase 6 owns the full outcome-sequence tests).
 - Expired session cleanup.
 
 ### Authorization
@@ -56,7 +56,7 @@ Create an admin via the CLI (stdin password) → log in → full conversation fl
 
 ## Required tests
 
-Cross-user read/write/delete/generation-observe (all `404`); unauthenticated access to every protected route (enumerate routes from the router so new routes can't be missed); disabled user; absolute and idle expiry; logout invalidation; session rotation on login (fixation); role change takes effect on the next request; CSRF missing/invalid on every state-changing route (enumerated); registration closed/open; username uniqueness under concurrent registration; no `passwordHash` in any response; `--adopt-local-data` and the default (untouched) path; a code check (test or grep in CI) that no route reads identity from the request; **rate limiting**: login attempts exceed limit → `429` with `Retry-After`, register attempts exceed limit → `429`, rate limit resets after window.
+Cross-user read/write/delete/generation-observe (all `404`); unauthenticated access to every protected route (enumerate routes from the router so new routes can't be missed); disabled user with post-revocation requests returning 401 and Phase 4 in-memory cancellation/completion race tests proving no durable checkpoint artifacts (Phase 6 separately asserts the durable `commitPending` outcome sequence for cancellation-first, completion-first, malformed parents, and entry-checkpoint failure); absolute and idle expiry; logout invalidation; session rotation on login (fixation); role change takes effect on the next request; CSRF missing/invalid on every state-changing route (enumerated); registration closed/open; username uniqueness under concurrent registration; no `passwordHash` in any response; `--adopt-local-data` and the default (untouched) path; a code check (test or grep in CI) that no route reads identity from the request; **rate limiting**: login attempts exceed limit → `429` with `Retry-After`, register attempts exceed limit → `429`, rate limit resets after window.
 
 ## Out of scope
 

@@ -2,7 +2,7 @@
 
 A self-hosted, multi-user chat application with canonical Markdown storage, multi-provider LLM support, and a privacy-first architecture.
 
-> **Status**: Phases 1–2 are complete — foundation plus the server-owned llama.cpp provider, in-memory generation lifecycle, SSE observation, and minimal chat UI. Phase 3 (persistence) is next; Phases 3–17 remain planned. See [Development Phases](#development-phases).
+> **Status**: Phases 1–2 are complete — foundation plus the server-owned llama.cpp provider, in-memory generation lifecycle, SSE observation, and minimal chat UI. Phase 3/6 specification revision 10 is in independent verification; no Phase 3 implementation has started. Phases 3–17 remain planned. See [Development Phases](#development-phases).
 
 ## Overview
 
@@ -173,7 +173,8 @@ single-process.
   unparsed bodies (e.g. `text/plain`) are rejected with `VALIDATION`.
 - `GET /api/generations/:id/stream` → SSE with `Content-Type: text/event-stream`,
   `Cache-Control: no-cache`, `X-Accel-Buffering: no`, no compression, numeric
-  monotonically increasing ids, and `: ping` heartbeats at least every 15 seconds.
+  increasing ids (legacy Phase 2 behavior; the Phase 6 target reserves 0 for
+  no-event and starts real ids at 1), and `: ping` heartbeats at least every 15 seconds.
 
 The first SSE event is always `snapshot`; live `content` and `reasoning` events
 carry `{ "delta" }`, and `terminal` carries the final snapshot. Reconnecting
@@ -182,7 +183,11 @@ replay buffer or `Last-Event-ID` resume guarantee (Phase 6 adds those). Closing
 or reloading an SSE connection only removes an observer; it never cancels the
 server-owned generation. Terminal records expire after `GENERATION_TTL_MS` and
 the cap evicts oldest terminal records first; if all records are active, the
-oldest is cancelled through the same guarded transition before eviction.
+oldest is cancelled through the same guarded transition before eviction. **This is
+legacy implemented Phase 2 behavior only.** The revision 10 target forbids active
+cancellation: submissions use reversible reservations and return `GENERATION_CAPACITY`
+at cap without synchronous eviction; independent housekeeping evicts terminal records
+only, by `(terminalAt, generationId UUID lexicographic ascending)`.
 
 The minimal UI keeps the model selector and composer keyboard accessible,
 uses a separate collapsed reasoning `<details>` area, provides Send/Cancel/
@@ -191,10 +196,18 @@ so keyboard focus is never dropped), and exposes polite status and assertive
 error live regions. The composer stays editable while a generation runs
 (submission is guarded, so Enter keeps focus); a definitively rejected send is
 marked not-sent and retried in one click, while a lost/invalid response is
-marked send-unconfirmed and requires an informed confirmation before retry
-(the server may have accepted it); both are excluded from later history. A
-fatally closed stream (e.g. HTTP 404 for an evicted generation) is verified
-and forgotten instead of reconnecting forever, and a failed verification shows
+marked send-unconfirmed and requires informed reconciliation before any retry
+(the server may have accepted it). Pre-persistence rejections are excluded from
+history; any persisted user message remains canonical. From Phase 6,
+automatic association requires authoritative attempt ids from the same/previous
+`202` or definite error response; otherwise explicit user confirmation is required,
+and `latestAttempt`/`lastSubmission` alone never proves identity across sessions.
+Complete canonical groups determine actual status after eviction; ambiguous
+no-group cases show `unknown`. Post-append 422/known-500 responses reconcile their
+exact `userMessageId` without automatic or one-click duplication. A fatally closed stream (e.g. HTTP 404 for an
+evicted generation) is verified and forgotten in Phase 2; Phase 6 instead resyncs
+canonical conversation state by `assistantMessageId`, preserving canonical complete
+status and showing status unknown when no block matches. A failed verification shows
 an explicit status-unknown line; transient restore/model failures offer direct
 retry with model-specific copy. It uses the existing flat tokens and reduced-
 motion rule; Phase 2 adds no shimmer or auto-scroll animation. Built-client
@@ -277,12 +290,17 @@ All persistent state lives under `data/`:
 data/
 ├── <user-uuid>/
 │   ├── user.json                    # Account record
-│   ├── chats/<conversation-uuid>.md # Canonical conversations
+│   ├── chats/
+│   │   ├── <conversation-uuid>.md         # Canonical conversation
+│   │   ├── .<conversation-uuid>.deleting  # Durable deletion mark; never indexed
+│   │   └── <conversation-uuid>.tools.json # Per-conversation tool settings
 │   ├── attachments/<uuid>/          # File attachments
 │   └── index/chats.json             # Derived index (rebuildable)
 └── _system/
     ├── users.index.json             # Username → UUID map
     ├── sessions/                    # Server-side sessions
+    ├── generations/<uuid>.json      # Generation checkpoints (Phase 6)
+    ├── generations/<uuid>.wal.jsonl # fsynced output WAL (Phase 6)
     ├── providers.json               # Provider configuration (contains secrets)
     ├── settings.json                # Admin settings
     └── audit/                       # Admin audit log
@@ -299,6 +317,7 @@ disposable generation records, not user conversations.
 
 - [PLAN.md](PLAN.md) — Implementation strategy and phase overview
 - [docs/DESIGN.md](docs/DESIGN.md) — Design decisions and visual direction
+- [docs/ADR-0001-tool-blocks-v1.md](docs/ADR-0001-tool-blocks-v1.md) — Accepted v1 tool-block grammar and prompt rules
 - [docs/provider-notes.md](docs/provider-notes.md) — Live probe register and UNVERIFIED limitations
 - [docs/GAP-ANALYSIS.md](docs/GAP-ANALYSIS.md) — Gap analysis from multi-skill review
 - [docs/SKILL-ANALYSIS.md](docs/SKILL-ANALYSIS.md) — Complete 12-skill analysis findings

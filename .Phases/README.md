@@ -12,7 +12,7 @@ Prompts for building the app with Vibe Code, one phase at a time.
 | `phase-03-persistence.md`          | Canonical Markdown, index, durable writes, prompt assembly                           | `phase-3`  |
 | `phase-04-auth-multiuser.md`       | Accounts, sessions, CSRF, isolation, login UI, first-admin CLI                       | `phase-4`  |
 | `phase-05-providers-models.md`     | Multi-provider, model cache, SSRF                                                    | `phase-5`  |
-| `phase-06-production-streaming.md` | Replay, resync, checkpoints, restart policy, Playwright                              | `phase-6`  |
+| `phase-06-production-streaming.md` | Stable replay/resync, checkpoint+WAL recovery, retention, reconciliation, Playwright | `phase-6`  |
 | `phase-07-core-ui.md`              | Desktop chat UI, safe Markdown rendering, scroll intent                              | `phase-7`  |
 | `phase-08-state-loading.md`        | Concurrent loading, request lifecycle, optimistic updates                            | `phase-8`  |
 | `phase-09-admin.md`                | Users, providers, models, settings, audit                                            | `phase-9`  |
@@ -43,10 +43,13 @@ Prompts for building the app with Vibe Code, one phase at a time.
 data/
 ├── <user-uuid>/
 │   ├── user.json
-│   ├── chats/<conversation-uuid>.md      canonical
+│   ├── chats/
+│   │   ├── <conversation-uuid>.md         canonical
+│   │   ├── .<conversation-uuid>.deleting  durable deletion mark; never indexed
+│   │   └── <conversation-uuid>.tools.json canonical per-conversation tool settings
 │   ├── attachments/<attachment-uuid>/     canonical (blob + meta.json)
 │   └── index/chats.json                   derived, deletable
-└── _system/                               sessions, generations, providers, settings, audit
+└── _system/                               sessions, generation checkpoints + WAL, providers, settings, audit
 ```
 
 Deleting `data/<user-uuid>/` removes that user completely.
