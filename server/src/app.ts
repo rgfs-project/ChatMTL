@@ -10,6 +10,7 @@ import {
 import { AppError } from './errors/app-error';
 import type { GenerationRouteService } from './generations/generation-service';
 import type { Logger } from './logger';
+import type { ProviderRegistry } from './providers/registry';
 import { createErrorHandler } from './middleware/error-handler';
 import { notFoundHandler } from './middleware/not-found';
 import { createAuthRouter } from './routes/auth';
@@ -24,6 +25,7 @@ export const JSON_BODY_LIMIT = '100kb';
 
 export interface AppOptions {
   generationManager?: GenerationRouteService;
+  providerRegistry?: ProviderRegistry;
   heartbeatMs?: number;
   conversationService?: ConversationRouteService;
   /** Retained for explicit Phase 3 adapters; production passes the façade. */
@@ -76,6 +78,7 @@ export function createApp(logger: Logger, options: AppOptions = {}): Express {
     app.use(
       createGenerationRouter(options.generationManager, auth, {
         heartbeatMs: options.heartbeatMs,
+        providerRegistry: options.providerRegistry,
       }),
     );
   }
@@ -86,6 +89,7 @@ export function createApp(logger: Logger, options: AppOptions = {}): Express {
   app.locals.auth = auth;
   app.locals.authService = options.authService;
   app.locals.generationManager = options.generationManager;
+  app.locals.providerRegistry = options.providerRegistry;
 
   app.use(notFoundHandler);
   app.use(

@@ -10,6 +10,7 @@ import {
   isTerminalGenerationState,
   type GenerationSnapshot,
   type ModelInfo,
+  type ProviderModelGroup,
 } from '@shared/generation';
 
 import {
@@ -21,12 +22,12 @@ import {
 } from './api/conversations';
 import {
   cancelGeneration,
-  fetchModels,
+  fetchModelCatalog,
   GenerationHttpError,
   generationStreamUrl,
   parseDeltaData,
   parseSnapshotData,
-  startPersistentGeneration,
+  startProviderGeneration,
 } from './api/generations';
 import { isAbortError } from './api/health';
 
@@ -34,6 +35,29 @@ function errorMessage(error: unknown): string {
   if (error instanceof GenerationHttpError) return error.message;
   if (isAbortError(error)) return '';
   return 'The request could not be completed. Check the server and try again.';
+}
+
+interface ModelSelection {
+  providerId?: string;
+  modelId: string;
+}
+
+function encodePair(selection: ModelSelection): string {
+  return JSON.stringify([selection.providerId ?? null, selection.modelId]);
+}
+
+function decodePair(value: string): ModelSelection | null {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (!Array.isArray(parsed) || parsed.length !== 2) return null;
+    const [providerId, modelId] = parsed as [unknown, unknown];
+    if (typeof modelId !== 'string' || modelId.length === 0) return null;
+    if (providerId === null) return { modelId };
+    if (typeof providerId !== 'string' || providerId.length === 0) return null;
+    return { providerId, modelId };
+  } catch {
+    return null;
+  }
 }
 
 function BlockView({ block }: { block: ConversationBlock }) {
@@ -70,7 +94,8 @@ export default function ConversationPanel() {
   const [detail, setDetail] = useState<ConversationDetail | null>(null);
   const [titleDraft, setTitleDraft] = useState('');
   const [models, setModels] = useState<ModelInfo[]>([]);
-  const [model, setModel] = useState('');
+  const [modelGroups, setModelGroups] = useState<ProviderModelGroup[]>([]);
+  const [selection, setSelection] = useState<ModelSelection | null>(null);
   const [composer, setComposer] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -145,11 +170,27 @@ export default function ConversationPanel() {
     let mounted = true;
     void (async () => {
       try {
-        const [list, modelResult] = await Promise.all([listConversations(), fetchModels()]);
+        const [list, modelResult] = await Promise.all([listConversations(), fetchModelCatalog()]);
         if (!mounted) return;
         setConversations(list.conversations);
-        setModels(modelResult.models);
-        setModel((current) => current || modelResult.models[0]?.id || '');
+        if ('providers' in modelResult) {
+          setModelGroups(modelResult.providers);
+          setModels([]);
+          const first = modelResult.providers.find((group) => group.models.length > 0);
+          const firstModel = first?.models[0];
+          setSelection(
+            (current) =>
+              current ??
+              (first !== undefined && firstModel !== undefined
+                ? { providerId: first.providerId, modelId: firstModel.id }
+                : null),
+          );
+        } else {
+          setModels(modelResult.models);
+          setModelGroups([]);
+          const firstModel = modelResult.models[0];
+          setSelection((current) => current ?? (firstModel ? { modelId: firstModel.id } : null));
+        }
         setStatus('Ready.');
         const first = list.conversations[0];
         if (first) await openConversation(first.id);
@@ -320,9 +361,10 @@ export default function ConversationPanel() {
   const send = async () => {
     const id = selectedRef.current;
     const content = composer;
+    const selected = selection;
     if (
       id === null ||
-      model.length === 0 ||
+      selected === null ||
       content.trim().length === 0 ||
       busy ||
       sendingRef.current ||
@@ -339,14 +381,20 @@ export default function ConversationPanel() {
     setComposer('');
     setStatus('Sending…');
     try {
-      const created = await startPersistentGeneration(id, model, content);
+      const created = await startProviderGeneration(
+        id,
+        selected.providerId,
+        selected.modelId,
+        content,
+      );
       if (operationRef.current !== epoch) return;
       activeRef.current = created.generationId;
       setActiveId(created.generationId);
       setLive({
         generationId: created.generationId,
         assistantMessageId: created.assistantMessageId,
-        model,
+        model: selected.modelId,
+        ...(selected.providerId !== undefined ? { providerId: selected.providerId } : {}),
         state: GenerationState.PENDING,
         content: '',
         reasoning: '',
@@ -500,14 +548,56 @@ export default function ConversationPanel() {
           <label htmlFor="conversation-model">Model</label>
           <select
             id="conversation-model"
-            value={model}
-            onChange={(event) => setModel(event.target.value)}
+            value={
+              selection === null
+                ? ''
+                : modelGroups.length > 0
+                  ? encodePair(selection)
+                  : selection.modelId
+            }
+            onChange={(event) => {
+              if (modelGroups.length === 0) {
+                setSelection(
+                  event.target.value.length > 0 ? { modelId: event.target.value } : null,
+                );
+              } else {
+                setSelection(decodePair(event.target.value));
+              }
+            }}
           >
-            {models.length === 0 && <option value="">No models available</option>}
-            {models.map((item) => (
-              <option key={item.id} value={item.id}>
-                {item.id}
-              </option>
+            {models.length === 0 && modelGroups.every((group) => group.models.length === 0) && (
+              <option value="">No models available</option>
+            )}
+            {modelGroups.length === 0 &&
+              models.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.id}
+                </option>
+              ))}
+            {modelGroups.map((group) => (
+              <optgroup
+                key={group.providerId}
+                label={`${group.providerName} — ${group.status}${group.stale ? ' (stale)' : ''}`}
+              >
+                {group.models.map((item) => (
+                  <option
+                    key={item.id}
+                    value={encodePair({ providerId: group.providerId, modelId: item.id })}
+                  >
+                    {item.id}
+                    {group.stale ? ' (stale)' : ''}
+                  </option>
+                ))}
+                {group.models.length === 0 && (
+                  <option value="" disabled>
+                    {group.status === 'unavailable'
+                      ? 'Provider unavailable'
+                      : group.status === 'disabled'
+                        ? 'Provider disabled'
+                        : 'No models available'}
+                  </option>
+                )}
+              </optgroup>
             ))}
           </select>
           <label htmlFor="conversation-composer">Message</label>
@@ -527,7 +617,7 @@ export default function ConversationPanel() {
                 unconfirmed ||
                 activeId !== null ||
                 selectedId === null ||
-                model.length === 0 ||
+                selection === null ||
                 composer.trim().length === 0
               }
             >

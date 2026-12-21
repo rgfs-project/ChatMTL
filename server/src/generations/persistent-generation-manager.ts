@@ -14,6 +14,10 @@ import {
   type GenerationSnapshot,
   type ModelInfo,
   type PersistentGenerationCreated,
+  type ProviderCapabilities,
+  type ProviderCapabilitySources,
+  type ProviderInfo,
+  type ProviderModelGroup,
   type TerminalGenerationState,
 } from '@shared/generation';
 import {
@@ -27,7 +31,9 @@ import { CanonicalBodyNormalizer, isUnicodeScalarString } from '@shared/conversa
 import { MAX_TIMER_MS } from '../config';
 import { AppError } from '../errors/app-error';
 import type { Logger } from '../logger';
-import { normalizeProviderError } from '../providers/errors';
+import { fallbackTokenCount, type ExactBodyTokenCounter } from '../providers/counting';
+import { normalizeProviderError, providerErrorToAppError } from '../providers/errors';
+import type { ProviderRegistry, ValidatedProviderModel } from '../providers/registry';
 import type { Provider, ProviderChatRequest } from '../providers/types';
 import { AsyncQueue } from '../storage/lock';
 import type { ConversationStorage } from '../storage/conversation-storage';
@@ -36,10 +42,28 @@ import {
   type GenerationObserver,
   type GenerationObservation,
 } from './generation-manager';
-import { assembleInitialPrompt, InitialContextTooLargeError } from './prompt';
+import { assembleInitialPromptWithPolicy, InitialContextTooLargeError } from './prompt';
+
+function validProviderId(value: string): boolean {
+  return [...value].every((character) => {
+    const code = character.charCodeAt(0);
+    return code > 31 && code !== 127;
+  });
+}
 
 export const persistentGenerationInputSchema = z.strictObject({
   conversationId: z.string().refine(isCanonicalUuid, 'Invalid conversation id'),
+  // Optional only for Phase 3/4 compatibility; Phase 5 clients send the pair.
+  providerId: z
+    .string()
+    .min(1)
+    .max(128)
+    .refine(
+      (value) => value.trim() === value && value.trim().length > 0,
+      'Provider must not be blank',
+    )
+    .refine(validProviderId, 'Provider must not contain control characters')
+    .optional(),
   model: z
     .string()
     .min(1)
@@ -60,7 +84,15 @@ export interface PersistentGenerationRecord {
   conversationId: string;
   userMessageId: string;
   assistantMessageId: string;
+  providerId: string;
   model: string;
+  /** Internal selected adapter; never serialized into a response DTO. */
+  provider: Provider;
+  timeoutMs: number;
+  contextTokens: number;
+  capabilities: ProviderCapabilities;
+  capabilitySources: ProviderCapabilitySources;
+  countRequestTokens: ExactBodyTokenCounter;
   request: ProviderChatRequest;
   serializedRequest: string;
   state: GenerationState;
@@ -107,7 +139,10 @@ export class GenerationCapCoordinator {
 }
 
 export interface PersistentGenerationManagerOptions {
-  provider: Provider | null;
+  /** Legacy single-provider adapter retained for Phase 2/3 direct users. */
+  provider?: Provider | null;
+  /** Shared Phase 5 pair-aware production registry. */
+  providerRegistry?: ProviderRegistry;
   storage: ConversationStorage;
   timeoutMs?: number;
   maxOutputTokens?: number;
@@ -174,6 +209,7 @@ export class PersistentGenerationManager {
   readonly storage: ConversationStorage;
   readonly coordinator: GenerationCapCoordinator;
   private readonly provider: Provider | null;
+  private readonly providerRegistry: ProviderRegistry | undefined;
   private readonly discovery: GenerationManager;
   private readonly timeoutMs: number;
   private readonly retentionMs: number;
@@ -191,7 +227,8 @@ export class PersistentGenerationManager {
   private closed = false;
 
   constructor(options: PersistentGenerationManagerOptions) {
-    this.provider = options.provider;
+    this.provider = options.provider ?? null;
+    this.providerRegistry = options.providerRegistry;
     this.storage = options.storage;
     this.timeoutMs = options.timeoutMs ?? 120_000;
     this.maxOutputTokens = options.maxOutputTokens ?? 2_048;
@@ -223,7 +260,7 @@ export class PersistentGenerationManager {
     // Reuse the Phase 2 discovery validator without using its legacy cap or
     // generation records.  Discovery remains fresh on every call.
     this.discovery = new GenerationManager({
-      provider: options.provider,
+      provider: this.provider,
       timeoutMs: this.timeoutMs,
       maxOutputTokens: this.maxOutputTokens,
       defaultContextTokens: this.defaultContextTokens,
@@ -263,7 +300,20 @@ export class PersistentGenerationManager {
   }
 
   async listModels(): Promise<ModelInfo[]> {
+    if (this.providerRegistry !== undefined) {
+      return (await this.listProviderModels()).flatMap((group) => group.models);
+    }
     return this.discovery.listModels();
+  }
+
+  async listProviderModels(): Promise<ProviderModelGroup[]> {
+    if (this.providerRegistry === undefined) throw AppError.providerUnavailable();
+    return this.providerRegistry.listProviderModels();
+  }
+
+  async listProviders(): Promise<ProviderInfo[]> {
+    if (this.providerRegistry === undefined) throw AppError.providerUnavailable();
+    return this.providerRegistry.listProviders();
   }
 
   private mintId(): string {
@@ -286,16 +336,52 @@ export class PersistentGenerationManager {
     return this.require(id);
   }
 
-  private async validateModel(model: string, persistence: 'none' | 'dispatch'): Promise<void> {
+  private async validateModel(
+    model: string,
+    persistence: 'none' | 'dispatch',
+    providerId = this.providerId,
+  ): Promise<ValidatedProviderModel> {
+    if (this.providerRegistry !== undefined) {
+      try {
+        return await this.providerRegistry.validatePair(providerId, model);
+      } catch (error) {
+        const safe = error instanceof AppError ? error : providerErrorToAppError(error);
+        if (persistence === 'dispatch') throw safe;
+        throw persistenceError(safe, 'none');
+      }
+    }
+    if (providerId !== this.providerId) {
+      const error = AppError.providerNotFound();
+      if (persistence === 'dispatch') throw error;
+      throw persistenceError(error, 'none');
+    }
     try {
-      let models = await this.listModels();
+      let models = await this.discovery.listModels();
       if (!models.some((candidate) => candidate.id === model)) {
         // Exactly one fresh retry on a miss; no cache or unverified pair source.
-        models = await this.listModels();
+        models = await this.discovery.listModels();
       }
-      if (!models.some((candidate) => candidate.id === model)) {
-        throw AppError.modelNotFound();
-      }
+      const selected = models.find((candidate) => candidate.id === model);
+      if (selected === undefined) throw AppError.modelNotFound();
+      if (this.provider === null) throw AppError.providerUnavailable();
+      return {
+        providerId: this.providerId,
+        modelId: model,
+        provider: this.provider,
+        model: selected,
+        timeoutMs: this.timeoutMs,
+        contextTokens: this.defaultContextTokens,
+        capabilities: { vision: false, reasoning: false, tools: false, requestTokenCount: false },
+        capabilitySources: {
+          vision: 'default',
+          reasoning: 'default',
+          tools: 'default',
+          requestTokenCount: 'fallback',
+          contextTokens: 'default',
+        },
+        countRequestTokens: async (body) => fallbackTokenCount(body),
+        exactBodyCounterEnabled: false,
+      };
     } catch (error) {
       if (persistence === 'dispatch') throw error;
       throw persistenceError(error, 'none');
@@ -342,15 +428,17 @@ export class PersistentGenerationManager {
     }
     if (this.closed) throw persistenceError(AppError.providerUnavailable(), 'none');
     const conversationId = parsed.data.conversationId;
+    const providerId = parsed.data.providerId ?? this.providerId;
     const submission = await this.storage.withConversationLock(conversationId, async () => {
       let reservationToken: string | null = null;
       let userMessageId: string | null = null;
       let userAppended = false;
+      let validated: ValidatedProviderModel | null = null;
       try {
         // Parent validity and active-work rejection precede cap/reservation.
         await this.storage.readLocked(conversationId);
         this.assertNoActive(conversationId);
-        await this.validateModel(parsed.data.model, 'none');
+        validated = await this.validateModel(parsed.data.model, 'none', providerId);
         if (this.closed) throw AppError.providerUnavailable();
         reservationToken = await this.coordinator.queue.run(async () => {
           if (this.closed) throw AppError.providerUnavailable();
@@ -360,10 +448,13 @@ export class PersistentGenerationManager {
           await this.storage.readLocked(conversationId);
           this.assertNoActive(conversationId);
           if (this.closed) throw AppError.providerUnavailable();
+          if (this.providerRegistry !== undefined || this.coordinator.count >= this.cap) {
+            // Pair-aware submissions revalidate after every cap-queue wait.
+            // At cap this also gives model/provider failure precedence over
+            // capacity, including when an older attempt holds the last slot.
+            validated = await this.validateModel(parsed.data.model, 'none', providerId);
+          }
           if (this.coordinator.count >= this.cap) {
-            // Model/provider failure has precedence over capacity even when
-            // discovery changed while this request waited for the queue.
-            await this.validateModel(parsed.data.model, 'none');
             throw AppError.generationCapacity({ persistence: 'none' });
           }
           const token = this.mintId();
@@ -375,6 +466,8 @@ export class PersistentGenerationManager {
           });
           return token;
         });
+        const acceptance = validated;
+        if (acceptance === null) throw AppError.internal('Missing provider validation');
         userMessageId = this.mintId();
         const appended = await this.storage.appendUserMessageLocked(
           conversationId,
@@ -384,14 +477,15 @@ export class PersistentGenerationManager {
         userAppended = true;
         let prompt;
         try {
-          prompt = assembleInitialPrompt({
+          prompt = await assembleInitialPromptWithPolicy({
             conversation: appended.conversation,
             conversationId,
             newestUserMessageId: userMessageId,
             requestId: '',
             model: parsed.data.model,
             maxOutputTokens: this.maxOutputTokens,
-            defaultContextTokens: this.defaultContextTokens,
+            contextTokens: acceptance.contextTokens,
+            countTokens: acceptance.countRequestTokens,
             logger: this.logger,
           });
         } catch (error) {
@@ -417,7 +511,14 @@ export class PersistentGenerationManager {
           conversationId,
           userMessageId,
           assistantMessageId,
+          providerId: acceptance.providerId,
           model: parsed.data.model,
+          provider: acceptance.provider,
+          timeoutMs: acceptance.timeoutMs,
+          contextTokens: acceptance.contextTokens,
+          capabilities: acceptance.capabilities,
+          capabilitySources: acceptance.capabilitySources,
+          countRequestTokens: acceptance.countRequestTokens,
           request,
           serializedRequest: prompt.serializedBody,
           state: GenerationState.PENDING,
@@ -502,12 +603,13 @@ export class PersistentGenerationManager {
   private armTimeout(record: PersistentGenerationRecord): void {
     record.timeoutTimer = setTimeout(() => {
       record.timeoutTimer = null;
+      record.terminalError ??= { code: ErrorCode.PROVIDER_TIMEOUT };
       record.abortController?.abort();
-      void this.provider?.cancel(record.id).catch(() => undefined);
+      void record.provider.cancel(record.id).catch(() => undefined);
       void this.finalize(record, GenerationState.TIMED_OUT).catch((error: unknown) => {
         this.logger?.error('generation timeout disposition failed', { err: error });
       });
-    }, this.timeoutMs);
+    }, record.timeoutMs);
     unrefTimer(record.timeoutTimer);
   }
 
@@ -519,6 +621,9 @@ export class PersistentGenerationManager {
       state: record.state,
       content: record.content,
       reasoning: record.reasoning,
+      ...(this.providerRegistry !== undefined
+        ? { providerId: record.providerId, error: record.terminalError }
+        : {}),
     });
   }
 
@@ -624,6 +729,7 @@ export class PersistentGenerationManager {
       return;
     }
     let dispatch = false;
+    let dispatchProvider: Provider | null = null;
     let dispatchError: unknown = null;
     let deletionWon = false;
     try {
@@ -634,10 +740,21 @@ export class PersistentGenerationManager {
           return;
         }
         try {
-          // Existence/deletion/validity, model recheck, signal arming, and
-          // registration are one dispatch critical section.
+          // Existence/deletion/validity, pair recheck, exact-body budget,
+          // signal arming, and registration are one dispatch critical section.
+          // Every future tool dispatch must use this same locked recheck.
           await this.storage.readLocked(record.conversationId);
-          await this.validateModel(record.model, 'dispatch');
+          const validated = await this.validateModel(record.model, 'dispatch', record.providerId);
+          const tokenCount = await validated.countRequestTokens(record.serializedRequest);
+          if (tokenCount > validated.contextTokens - this.maxOutputTokens) {
+            throw AppError.contextTooLarge();
+          }
+          record.provider = validated.provider;
+          record.contextTokens = validated.contextTokens;
+          record.capabilities = validated.capabilities;
+          record.capabilitySources = validated.capabilitySources;
+          record.countRequestTokens = validated.countRequestTokens;
+          dispatchProvider = validated.provider;
           // Cancellation/finalization does not need the conversation lock to
           // freeze output, so recheck it after discovery as well.
           if (record.barrierStarted || isTerminalGenerationState(record.state)) return;
@@ -670,11 +787,7 @@ export class PersistentGenerationManager {
       await this.finalize(record, GenerationState.FAILED);
       return;
     }
-    const provider = this.provider;
-    if (provider === null) {
-      await this.finalize(record, GenerationState.FAILED);
-      return;
-    }
+    const provider = dispatchProvider ?? record.provider;
     const controller = record.abortController;
     if (
       record.barrierStarted ||
@@ -817,7 +930,7 @@ export class PersistentGenerationManager {
           id: record.assistantMessageId,
           body: record.content,
           status: terminalStatus(state),
-          provider: this.providerId,
+          provider: record.providerId,
           model: record.model,
         };
         try {
@@ -854,7 +967,7 @@ export class PersistentGenerationManager {
     const record = this.require(id);
     if (isTerminalGenerationState(record.state)) return this.snapshot(record);
     record.abortController?.abort();
-    void this.provider?.cancel(id).catch(() => undefined);
+    void record.provider.cancel(id).catch(() => undefined);
     return this.finalize(record, GenerationState.CANCELLED);
   }
 
@@ -880,7 +993,7 @@ export class PersistentGenerationManager {
       record.deletionMarked = true;
       record.acceptingDeltas = false;
       record.abortController?.abort();
-      void owner.provider?.cancel(record.id).catch(() => undefined);
+      void record.provider.cancel(record.id).catch(() => undefined);
       if (record.terminalPromise === null) {
         void owner.finalize(record, GenerationState.CANCELLED).catch((error: unknown) => {
           owner.logger?.error('deletion disposition failed', { err: error });
@@ -967,7 +1080,7 @@ export class PersistentGenerationManager {
     if (this.housekeepingTimer !== null) clearInterval(this.housekeepingTimer);
     for (const record of [...this.records.values()]) {
       record.abortController?.abort();
-      void this.provider?.cancel(record.id).catch(() => undefined);
+      void record.provider.cancel(record.id).catch(() => undefined);
       if (record.timeoutTimer !== null) clearTimeout(record.timeoutTimer);
       if (record.retentionTimer !== null) clearTimeout(record.retentionTimer);
       record.timeoutTimer = null;

@@ -209,9 +209,15 @@ describe('composition root', () => {
     expect(modelsResponse.status).toBe(200);
     const modelsBody = await modelsResponse.json();
     expect(modelsBody).toEqual({
-      models: [
-        { id: 'mock-model', contextLength: 8192 },
-        { id: 'mock-other', contextLength: 8192 },
+      providers: [
+        {
+          providerId: 'local',
+          providerName: 'Local',
+          status: 'ready',
+          stale: false,
+          // Live discovery context is UNVERIFIED, so the DTO omits it.
+          models: [{ id: 'mock-model' }, { id: 'mock-other' }],
+        },
       ],
     });
     expect(JSON.stringify(modelsBody)).not.toContain('composition-secret');

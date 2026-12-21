@@ -2,7 +2,7 @@ import type { Conversation } from '@shared/conversation';
 import type { GenerationMessage } from '@shared/generation';
 
 import type { Logger } from '../logger';
-import { fallbackTokenCount } from '../providers/counting';
+import { fallbackTokenCount, type ExactBodyTokenCounter } from '../providers/counting';
 import { serializeProviderChatRequest, type ProviderChatRequest } from '../providers/types';
 
 export { fallbackTokenCount } from '../providers/counting';
@@ -118,6 +118,64 @@ export function assembleInitialPrompt(options: {
     };
     const serializedBody = serializeProviderChatRequest(request);
     const tokenCount = fallbackTokenCount(serializedBody);
+    if (tokenCount <= budgetTokens) {
+      return {
+        request,
+        serializedBody,
+        tokenCount,
+        omittedToolCount: historical.omittedToolCount,
+        droppedHistoryCount,
+      };
+    }
+    if (droppable.length === 0) {
+      throw new InitialContextTooLargeError(options.newestUserMessageId, tokenCount, budgetTokens);
+    }
+    droppable.shift();
+    droppedHistoryCount += 1;
+  }
+}
+
+/**
+ * Phase 5 policy-aware variant. The counter receives the complete exact body
+ * for every candidate; no estimated per-message or generic tokenize count is
+ * substituted. The synchronous function above remains the legacy fallback API.
+ */
+export async function assembleInitialPromptWithPolicy(options: {
+  conversation: Conversation;
+  conversationId: string;
+  newestUserMessageId: string;
+  requestId: string;
+  model: string;
+  maxOutputTokens: number;
+  contextTokens: number;
+  countTokens: ExactBodyTokenCounter;
+  logger?: Logger;
+}): Promise<InitialPromptResult> {
+  const historical = assembleHistoricalPrompt(
+    options.conversation,
+    options.logger,
+    options.conversationId,
+  );
+  const systems = historical.entries.filter((entry) => entry.system);
+  const nonSystem = historical.entries.filter((entry) => !entry.system);
+  const newestIndex = nonSystem.findIndex((entry) => entry.id === options.newestUserMessageId);
+  if (newestIndex < 0) throw new TypeError('Newest canonical user is missing from prompt history');
+  const newest = nonSystem[newestIndex];
+  if (newest === undefined) throw new TypeError('Newest canonical user is missing');
+  const droppable = nonSystem.filter((_, index) => index !== newestIndex);
+  const budgetTokens = options.contextTokens - options.maxOutputTokens;
+  let droppedHistoryCount = 0;
+
+  for (;;) {
+    const entries = [...systems, ...droppable, newest];
+    const request: ProviderChatRequest = {
+      requestId: options.requestId,
+      model: options.model,
+      messages: entries.map((entry) => ({ ...entry.message })),
+      maxOutputTokens: options.maxOutputTokens,
+    };
+    const serializedBody = serializeProviderChatRequest(request);
+    const tokenCount = await options.countTokens(serializedBody);
     if (tokenCount <= budgetTokens) {
       return {
         request,

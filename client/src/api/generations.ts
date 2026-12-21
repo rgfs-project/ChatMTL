@@ -5,12 +5,14 @@ import {
   isGenerationSnapshot,
   isModelsResponse,
   isPersistentGenerationCreated,
+  isProviderModelsResponse,
   type GenerationCreated,
   type GenerationDelta,
   type GenerationMessage,
   type GenerationSnapshot,
   type ModelsResponse,
   type PersistentGenerationCreated,
+  type ProviderModelsResponse,
 } from '@shared/generation';
 
 import { apiFetch } from './fetch';
@@ -83,7 +85,9 @@ async function fetchJson(url: string, init: RequestInit, signal?: AbortSignal): 
   }
 }
 
-export async function fetchModels(signal?: AbortSignal): Promise<ModelsResponse> {
+export async function fetchModelCatalog(
+  signal?: AbortSignal,
+): Promise<ModelsResponse | ProviderModelsResponse> {
   const response = await fetchJson(
     '/api/models',
     { headers: { Accept: 'application/json' } },
@@ -91,6 +95,15 @@ export async function fetchModels(signal?: AbortSignal): Promise<ModelsResponse>
   );
   if (!response.ok) throw await errorFromResponse(response);
   const body = await responseJson(response);
+  if (!isModelsResponse(body) && !isProviderModelsResponse(body)) {
+    throw new GenerationResponseError();
+  }
+  return body;
+}
+
+/** Retained flat Phase 2 API; the active conversation UI uses fetchModelCatalog. */
+export async function fetchModels(signal?: AbortSignal): Promise<ModelsResponse> {
+  const body = await fetchModelCatalog(signal);
   if (!isModelsResponse(body)) throw new GenerationResponseError();
   return body;
 }
@@ -123,13 +136,19 @@ export async function startPersistentGeneration(
   model: string,
   content: string,
   signal?: AbortSignal,
+  providerId?: string,
 ): Promise<PersistentGenerationCreated> {
   const response = await fetchJson(
     '/api/generations',
     {
       method: 'POST',
       headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ conversationId, model, content }),
+      body: JSON.stringify({
+        conversationId,
+        model,
+        content,
+        ...(providerId !== undefined ? { providerId } : {}),
+      }),
     },
     signal,
   );
@@ -137,6 +156,16 @@ export async function startPersistentGeneration(
   const body = await responseJson(response);
   if (!isPersistentGenerationCreated(body)) throw new GenerationResponseError();
   return body;
+}
+
+export function startProviderGeneration(
+  conversationId: string,
+  providerId: string | undefined,
+  model: string,
+  content: string,
+  signal?: AbortSignal,
+): Promise<PersistentGenerationCreated> {
+  return startPersistentGeneration(conversationId, model, content, signal, providerId);
 }
 
 export const startConversationGeneration = startPersistentGeneration;

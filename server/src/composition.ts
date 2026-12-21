@@ -9,18 +9,23 @@ import {
   PROVIDER_DEFAULTS,
   resolveAuthSettings,
   resolveGenerationSettings,
+  resolveProviderSecuritySettings,
   resolveProviderSettings,
   type AppConfig,
 } from './config';
 import { MultiUserGenerationService } from './generations/multiuser-generation-service';
 import type { Logger } from './logger';
 import { LlamaCppProvider } from './providers/llama-cpp';
+import { ProviderRegistry } from './providers/registry';
+import { createSsrfPolicy } from './providers/ssrf';
 import { DataPaths } from './storage/paths';
 
 export interface CompositionRoot {
   app: Express;
   manager: MultiUserGenerationService;
-  provider: LlamaCppProvider | null;
+  /** Legacy local adapter view; pair-aware execution uses providers. */
+  readonly provider: LlamaCppProvider | null;
+  readonly providers: ProviderRegistry;
   storage: MultiUserConversationService;
   conversations: MultiUserConversationService;
   users: UserRegistry;
@@ -34,10 +39,26 @@ export interface CompositionRoot {
 /** Single production wiring path: config → accounts/sessions → isolated services → app. */
 export function createCompositionRoot(config: AppConfig, logger: Logger): CompositionRoot {
   const providerSettings = resolveProviderSettings(config);
+  const providerSecurity = resolveProviderSecuritySettings(config);
   const generationSettings = resolveGenerationSettings(config);
   const authSettings = resolveAuthSettings(config);
-  const provider = providerSettings === null ? null : new LlamaCppProvider(providerSettings);
   const paths = new DataPaths(config.DATA_DIR);
+  const policy = createSsrfPolicy({
+    allowPrivate: providerSecurity.allowPrivateProviderHosts,
+    allowlist: providerSecurity.providerHostAllowlist,
+  });
+  const defaultContextTokens =
+    providerSettings?.defaultContextTokens ?? PROVIDER_DEFAULTS.defaultContextTokens;
+  const maxOutputTokens = providerSettings?.maxOutputTokens ?? PROVIDER_DEFAULTS.maxOutputTokens;
+  const providers = new ProviderRegistry({
+    paths,
+    config,
+    logger,
+    policy,
+    discoveryTtlMs: providerSecurity.discoveryTtlMs,
+    defaultContextTokens,
+    maxOutputTokens,
+  });
   const users = new UserRegistry({ paths, logger });
   const sessions = new SessionStore({
     paths,
@@ -48,12 +69,11 @@ export function createCompositionRoot(config: AppConfig, logger: Logger): Compos
   const conversations = new MultiUserConversationService({ paths, users, logger });
   const manager = new MultiUserGenerationService({
     conversations,
-    provider,
+    providerRegistry: providers,
     logger,
     timeoutMs: providerSettings?.timeoutMs ?? PROVIDER_DEFAULTS.timeoutMs,
-    maxOutputTokens: providerSettings?.maxOutputTokens ?? PROVIDER_DEFAULTS.maxOutputTokens,
-    defaultContextTokens:
-      providerSettings?.defaultContextTokens ?? PROVIDER_DEFAULTS.defaultContextTokens,
+    maxOutputTokens,
+    defaultContextTokens,
     retentionMs: generationSettings.retentionMs,
     cap: generationSettings.cap,
   });
@@ -69,6 +89,7 @@ export function createCompositionRoot(config: AppConfig, logger: Logger): Compos
   });
   const app = createApp(logger, {
     generationManager: manager,
+    providerRegistry: providers,
     heartbeatMs: generationSettings.heartbeatMs,
     conversationService: conversations,
     authService: auth,
@@ -78,7 +99,11 @@ export function createCompositionRoot(config: AppConfig, logger: Logger): Compos
   return {
     app,
     manager,
-    provider,
+    get provider() {
+      const local = providers.getProviderSync('local');
+      return local instanceof LlamaCppProvider ? local : null;
+    },
+    providers,
     storage: conversations,
     conversations,
     users,
@@ -86,6 +111,7 @@ export function createCompositionRoot(config: AppConfig, logger: Logger): Compos
     auth,
     get ready() {
       readyPromise ??= (async () => {
+        await providers.initialize();
         await users.initialize();
         await conversations.initialize();
         await sessions.initialize();
@@ -96,6 +122,7 @@ export function createCompositionRoot(config: AppConfig, logger: Logger): Compos
     close() {
       closePromise ??= (async () => {
         await manager.closeAsync();
+        providers.close();
         auth.close();
       })();
       return closePromise;

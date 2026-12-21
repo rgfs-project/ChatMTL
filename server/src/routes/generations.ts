@@ -7,6 +7,8 @@ import {
   createGenerationSnapshot,
   createModelsResponse,
   createPersistentGenerationCreated,
+  createProviderModelsResponse,
+  createProvidersResponse,
   type GenerationSseEvent,
 } from '@shared/generation';
 
@@ -15,6 +17,7 @@ import { AppError } from '../errors/app-error';
 import type { GenerationObserver } from '../generations/generation-manager';
 import type { GenerationRouteService } from '../generations/generation-service';
 import { persistentGenerationInputSchema } from '../generations/persistent-generation-manager';
+import type { ProviderRegistry } from '../providers/registry';
 import { strictObject, validateBody } from '../validation';
 
 export const generationMessageSchema = strictObject({
@@ -57,6 +60,7 @@ function validatePersistentBody(schema: typeof persistentGenerationInputSchema) 
 
 export interface GenerationRouteOptions {
   heartbeatMs?: number;
+  providerRegistry?: ProviderRegistry;
 }
 
 export function formatSseEvent(event: GenerationSseEvent): string {
@@ -85,9 +89,29 @@ export function createGenerationRouter(
     throw new TypeError('SSE heartbeat must be between 1 and 15000 ms');
   }
 
+  if (options.providerRegistry !== undefined) {
+    router.get('/api/providers', auth.requireAuth, async (req, res, next) => {
+      try {
+        authenticatedRequest(req);
+        const providers = await options.providerRegistry?.listProviders();
+        res.status(200).json(createProvidersResponse(providers ?? []));
+      } catch (error) {
+        next(error);
+      }
+    });
+  }
+
   router.get('/api/models', auth.requireAuth, async (req, res, next) => {
     try {
       const userId = authenticatedRequest(req).user.id;
+      if (options.providerRegistry !== undefined) {
+        const groups = await options.providerRegistry.listProviderModels();
+        // Preserve the Phase 2/3 no-provider error; configured but unreachable
+        // providers instead receive their own unavailable/empty group.
+        if (groups.length === 0) throw AppError.providerUnavailable();
+        res.status(200).json(createProviderModelsResponse(groups));
+        return;
+      }
       const models = await manager.listModels(userId);
       res.status(200).json(createModelsResponse(models));
     } catch (error) {
