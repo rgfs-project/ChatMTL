@@ -190,6 +190,25 @@ describe('provider registry and discovery cache', () => {
     });
   });
 
+  it('marks last good stale when a manual refresh fails before the old TTL elapses', async () => {
+    const a = new FakeProvider();
+    const registry = fixture({ a }, { ttl: 60_000 });
+    await registry.listProviderModels();
+    a.error = new ProviderError(ErrorCode.PROVIDER_ERROR);
+    await expect(registry.refreshProviderModels('a')).rejects.toMatchObject({
+      code: ErrorCode.PROVIDER_ERROR,
+    });
+    expect((await registry.listProviderModels())[0]).toMatchObject({
+      status: 'stale',
+      stale: true,
+      models: [{ id: 'model' }],
+    });
+    // Settle the immediate stale-while-revalidate attempt before teardown.
+    await expect(registry.refreshProviderModels('a')).rejects.toMatchObject({
+      code: ErrorCode.PROVIDER_ERROR,
+    });
+  });
+
   it('distinguishes a successful empty list from a never-successful unavailable provider', async () => {
     const empty = new FakeProvider();
     empty.models = [];

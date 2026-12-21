@@ -27,9 +27,10 @@
     "index:rebuild": "node --import tsx scripts/rebuild-index.ts",
     "user:create": "node --import tsx scripts/user-create.ts",
     "verify:auth": "node --import tsx scripts/verify-auth.ts",
+    "verify:providers": "node --import tsx scripts/verify-providers.ts",
     "verify:generation": "node --import tsx scripts/verify-generation.ts",
     "verify:persistence": "node --import tsx scripts/verify-persistence.ts",
-    "verify": "node scripts/verify.mjs && npm run verify:auth && npm run verify:generation && npm run verify:persistence && node scripts/verify-dev-server.mjs"
+    "verify": "node scripts/verify.mjs && npm run verify:auth && npm run verify:providers && npm run verify:generation && npm run verify:persistence && node scripts/verify-dev-server.mjs"
   },
   "dependencies": {
     "argon2": "^0.45.3",

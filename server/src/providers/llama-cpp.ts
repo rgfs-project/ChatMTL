@@ -356,8 +356,9 @@ export class LlamaCppProvider implements Provider {
       ('ssrfPolicy' in options ? options.ssrfPolicy : undefined) ?? DEFAULT_SSRF_POLICY;
     let baseUrl: string;
     try {
-      validateProviderBaseUrl(options.baseUrl, ssrfPolicy);
-      baseUrl = options.baseUrl.replace(/\/+$/, '');
+      // Keep the exact normalized URL that was validated; never concatenate a
+      // raw spelling whose parser interpretation could differ at request time.
+      baseUrl = validateProviderBaseUrl(options.baseUrl, ssrfPolicy).href.replace(/\/+$/, '');
     } catch {
       throw new TypeError('Invalid llama.cpp base URL');
     }
@@ -415,9 +416,10 @@ export class LlamaCppProvider implements Provider {
           headers: this.headers('application/json'),
           signal: controller.signal,
         });
-      } catch {
+      } catch (error) {
         if (timedOut) throw new ProviderError(ErrorCode.PROVIDER_TIMEOUT);
         if (controller.signal.aborted) throw new ProviderCancelledError();
+        if (error instanceof ProviderError) throw error;
         throw new ProviderError(ErrorCode.PROVIDER_UNAVAILABLE);
       }
       if (!response.ok) {
@@ -483,9 +485,10 @@ export class LlamaCppProvider implements Provider {
           body: serializeProviderChatRequest(request),
           signal: controller.signal,
         });
-      } catch {
+      } catch (error) {
         if (timedOut) throw new ProviderError(ErrorCode.PROVIDER_TIMEOUT);
         if (controller.signal.aborted) throw new ProviderCancelledError();
+        if (error instanceof ProviderError) throw error;
         throw new ProviderError(ErrorCode.PROVIDER_UNAVAILABLE);
       }
 

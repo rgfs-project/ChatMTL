@@ -5,22 +5,24 @@
 
 ## Live observation register
 
-| Item                                              | Status         | Observation                                                |
-| ------------------------------------------------- | -------------- | ---------------------------------------------------------- |
-| GET /v1/models response shape and model id format | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made |
-| Streaming chunk shape and finish reasons          | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made |
-| Streaming finish reasons                          | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made |
-| Final usage/timings chunk                         | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made |
-| reasoning_content behavior                        | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made |
-| Context length discovery (/props and router mode) | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made |
-| Tokenize endpoint availability                    | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made |
-| Authentication with LLAMA_API_KEY                 | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made |
-| Authentication without LLAMA_API_KEY              | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made |
-| Unknown-model error response                      | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made |
-| Oversized-prompt error response                   | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made |
-| Multi-model discovery                             | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made |
-| Multi-model/router behavior                       | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made |
-| Streaming endpoint error responses                | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made |
+| Item                                                     | Status         | Observation                                                            |
+| -------------------------------------------------------- | -------------- | ---------------------------------------------------------------------- |
+| GET /v1/models response shape and model id format        | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made             |
+| Streaming chunk shape and finish reasons                 | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made             |
+| Streaming finish reasons                                 | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made             |
+| Final usage/timings chunk                                | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made             |
+| reasoning_content behavior                               | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made             |
+| Context length discovery (/props and router mode)        | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made             |
+| Tokenize endpoint availability                           | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made             |
+| Exact serialized request-body token counting             | **UNVERIFIED** | No live exact-body adapter was verified; Phase 5 fallback is mandatory |
+| Discovery-advertised vision/reasoning/tools capabilities | **UNVERIFIED** | Config source is used; absent or false tools are unsupported           |
+| Authentication with LLAMA_API_KEY                        | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made             |
+| Authentication without LLAMA_API_KEY                     | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made             |
+| Unknown-model error response                             | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made             |
+| Oversized-prompt error response                          | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made             |
+| Multi-model discovery                                    | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made             |
+| Multi-model/router behavior                              | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made             |
+| Streaming endpoint error responses                       | **UNVERIFIED** | LLAMA_BASE_URL is not configured; no live request was made             |
 
 ## Deterministic mock fixture (verified test double only)
 
@@ -29,9 +31,15 @@
 - **verified:** the fixture can return deterministic malformed chunks, HTTP failures, stalled streams, and cancellation gates for tests.
 - **UNVERIFIED:** these fixture choices do not establish what any live llama.cpp version or router does.
 
+## Phase 5 capability evidence decision
+
+- The production Phase 5 evidence record contains **no verified live capabilities**. Config `requestTokenCount: true` alone never enables request-level counting: an exact-body adapter and verified exact-body evidence are also required. Generic tokenize endpoints and generic probes do not qualify.
+- Until such evidence exists, counting is exactly `ceil(UTF8ByteLength(exactSerializedRequestBody) / 3)`. Invalid counter results and counter exceptions use the same fallback. The deterministic second mock's counter tests prove only test-double behavior, not live-provider support.
+- Schema-valid explicit config `contextTokens` is accepted through the config contract. Discovered context lengths and discovered capabilities still require verified evidence; current UNVERIFIED discoveries use `DEFAULT_CONTEXT_TOKENS` and config/default capability sources. Absent or false tools are unsupported, and historical tool blocks are always skipped.
+
 ## Limitations
 
-- Context budgeting and tokenization remain UNVERIFIED until a live probe establishes the endpoint and response shape; Phase 3 must not assume a tokenize endpoint or per-model context length.
+- Context budgeting and tokenization remain UNVERIFIED until a live probe establishes the endpoint and response shape; Phase 5 must not assume a tokenize endpoint, per-model context length, or exact-body counting capability.
 - Reasoning output depends on the model and llama.cpp `--reasoning-format` configuration; absence in one probe is not proof of universal absence.
 - The oversized-prompt probe is bounded and may not exceed a large live context; a successful response is not evidence that oversized prompts are accepted generally.
 - All upstream reads are byte-bounded and every upstream-derived note field is sanitized (control characters removed, length bounded, HTML and Markdown/table metacharacters escaped); a body that exceeds the bound is recorded as UNVERIFIED rather than read without limit.

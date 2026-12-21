@@ -56,6 +56,13 @@ afterEach(async () => {
 });
 
 describe('guarded provider transport (INV-19)', () => {
+  it('normalizes a malformed direct URL to ENDPOINT_NOT_ALLOWED', async () => {
+    const guardedFetch = createGuardedFetch();
+    await expect(guardedFetch('not a valid URL')).rejects.toMatchObject({
+      code: ErrorCode.ENDPOINT_NOT_ALLOWED,
+    });
+  });
+
   it('pins a real request to the checked address without a second rebinding resolution', async () => {
     const target = await startServer((_request, response) => {
       response.writeHead(200, { 'Content-Type': 'application/json' });

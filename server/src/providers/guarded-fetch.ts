@@ -95,12 +95,17 @@ function responseHeaders(response: IncomingMessage): Headers {
 }
 
 function pinnedLookup(pin: DnsAddress): NonNullable<RequestOptions['lookup']> {
-  return ((_hostname: string, options: { all?: boolean }, callback: unknown) => {
-    if (typeof callback !== 'function') return;
-    if (options.all === true) {
-      callback(null, [{ address: pin.address, family: pin.family }]);
+  return ((
+    _hostname: string,
+    options: { all?: boolean } | ((...args: unknown[]) => void),
+    callback?: unknown,
+  ) => {
+    const done = typeof options === 'function' ? options : callback;
+    if (typeof done !== 'function') return;
+    if (typeof options === 'object' && options.all === true) {
+      done(null, [{ address: pin.address, family: pin.family }]);
     } else {
-      callback(null, pin.address, pin.family);
+      done(null, pin.address, pin.family);
     }
   }) as NonNullable<RequestOptions['lookup']>;
 }
@@ -117,7 +122,12 @@ export function createGuardedFetch(options: GuardedFetchOptions = {}): typeof fe
   return (async (input: ProviderFetchInput, init?: RequestInit): Promise<Response> => {
     const rawUrl =
       typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-    const url = new URL(rawUrl);
+    let url: URL;
+    try {
+      url = new URL(rawUrl);
+    } catch {
+      throw new ProviderError(ErrorCode.ENDPOINT_NOT_ALLOWED);
+    }
     throwIfAborted(init?.signal);
     const resolution = resolver
       ? resolveProviderAddresses(url, policy, resolver)

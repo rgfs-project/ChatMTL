@@ -85,6 +85,45 @@ describe('real HTTP discovery normalization', () => {
     });
   });
 
+  it('preserves redirect refusal as PROVIDER_ERROR and never calls the target', async () => {
+    let targetHits = 0;
+    const target = await startDiscoveryServer((_request, response) => {
+      targetHits += 1;
+      response.writeHead(200, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({ data: [{ id: 'target' }] }));
+    });
+    const redirect = await startDiscoveryServer((_request, response) => {
+      response.writeHead(302, { Location: `${target.baseUrl}/v1/models` });
+      response.end();
+    });
+    const registry = registryFor(redirect.baseUrl);
+    await expect(registry.validatePair('http', 'target')).rejects.toMatchObject({
+      code: ErrorCode.PROVIDER_ERROR,
+      status: 502,
+    });
+    expect(targetHits).toBe(0);
+  });
+
+  it('preserves request-time DNS metadata denial as ENDPOINT_NOT_ALLOWED', async () => {
+    const entry: ProviderConfigEntry = {
+      id: 'http',
+      name: 'HTTP',
+      kind: 'openai-compatible',
+      baseUrl: 'http://provider.test',
+      timeoutMs: 1000,
+      capabilities: {},
+    };
+    const registry = new ProviderRegistry({
+      entries: [entry],
+      resolveDns: async () => [{ address: '169.254.169.254', family: 4 }],
+    });
+    registries.push(registry);
+    await expect(registry.validatePair('http', 'model')).rejects.toMatchObject({
+      code: ErrorCode.ENDPOINT_NOT_ALLOWED,
+      status: 400,
+    });
+  });
+
   it('maps applicable upstream failures without leaking their bodies', async () => {
     const running = await startDiscoveryServer((_request, response) => {
       response.writeHead(500, { 'Content-Type': 'application/json' });

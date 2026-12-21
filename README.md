@@ -1,8 +1,8 @@
 # ChatDS
 
-A self-hosted chat application with canonical Markdown storage, authenticated multi-user isolation, a server-owned llama.cpp provider, and a privacy-first, single-process architecture. Multi-provider boundaries are planned for Phase 5.
+A self-hosted chat application with canonical Markdown storage, authenticated multi-user isolation, validated multi-provider generation, SSRF protection, and a privacy-first, single-process architecture.
 
-> **Status**: Phases 1–4 are implemented locally — foundation, the server-owned llama.cpp provider, persistent canonical Markdown conversations with a derived index, atomic writes, process-local generation acceptance, a minimal conversation UI, and authenticated multi-user access. Phases 5–17 remain planned; Phase 6 durable checkpoints/WAL/replay/recovery are not implemented. Specification revision 11 decisions are incorporated; phase branches remain local and untagged unless explicitly requested. See [Development Phases](#development-phases).
+> **Status**: Phases 1–5 are implemented locally — foundation, the server-owned OpenAI-compatible provider, persistent canonical Markdown conversations with a derived index, atomic writes, process-local generation acceptance, authenticated multi-user access, and multi-provider model discovery/validation with SSRF protection. Phases 6–17 remain planned; Phase 6 durable checkpoints/WAL/replay/recovery are not implemented. Specification revision 11 decisions are incorporated; phase branches remain local and untagged unless explicitly requested. See [Development Phases](#development-phases).
 
 ## Overview
 
@@ -14,7 +14,7 @@ ChatDS is built on the principle that **the workspace belongs to the user**. Con
 - **Server-owned generation** — The server manages the LLM lifecycle; the browser is a thin client
 - **Local-first** — Single-process, single-host deployment with no cloud dependencies
 - **Authenticated multi-user** — Canonical per-user accounts, Argon2id passwords, server-side sessions, CSRF protection, and owner-scoped storage keep each user's data isolated; `LOCAL_USER_ID` is used only by the explicit legacy-data adoption CLI
-- **Provider boundary** — One server-owned llama.cpp provider is implemented; multi-provider configuration and SSRF protections arrive in Phase 5
+- **Provider boundary** — Server-owned OpenAI-compatible providers use validated `(providerId, modelId)` pairs, per-provider discovery caches, capability evidence, and request-time SSRF protection; live llama.cpp behavior remains UNVERIFIED
 
 ## Tech Stack
 
@@ -50,7 +50,7 @@ server/                     # Node 22 + Express 5 + TypeScript backend
     ├── errors/app-error.ts # AppError → canonical status/code/details
     ├── auth/               # Canonical users, Argon2id, sessions, CSRF, auth rate limits
     ├── middleware/         # Canonical error handler + 404 handler
-    ├── providers/          # Minimal Provider interface + llama.cpp HTTP/SSE adapter
+    ├── providers/          # Provider registry/config, discovery cache, SSRF transport + OpenAI-compatible adapter
     ├── storage/            # Safe paths, atomic writes, keyed locks, canonical conversations
     ├── conversations/      # Rebuildable derived index + required-userId façades
     ├── generations/        # Owner-scoped persistent manager + retained legacy manager
@@ -58,7 +58,7 @@ server/                     # Node 22 + Express 5 + TypeScript backend
     └── testing/            # Deterministic provider, SSE reader, explicit legacy test auth
 shared/                     # Shared types/DTOs via the @shared/* alias
 └── src/
-    ├── errors.ts           # Phase 1–4 ErrorCode + canonical error DTO
+    ├── errors.ts           # Phase 1–5 ErrorCode + canonical error DTO
     ├── auth.ts             # Username/password rules + public user/session DTO guards
     ├── conversation.ts     # Canonical v1 model + explicit conversation DTOs
     ├── conversation-format.ts # Strict v1 parser, pure serializer, normalization, CR stuffing
@@ -70,6 +70,7 @@ scripts/
 ├── verify.mjs              # Build + production smoke test (ephemeral port)
 ├── user-create.ts          # First-admin/user CLI; password only from prompt/stdin
 ├── verify-auth.ts          # Real CLI → login → conversation/SSE → isolation/logout/disable flow
+├── verify-providers.ts     # Real auth + two providers + discovery/stale/SSRF verification
 ├── verify-generation.ts    # Real HTTP/SSE generation, reconnect, cancel verification
 ├── verify-persistence.ts   # Authenticated persistence/restart/rebuild/corruption/delete verification
 ├── rebuild-index.ts        # Rebuild every canonical account's derived conversation index
@@ -104,8 +105,8 @@ scripts/
 
 ## Development Phases
 
-The project has 17 phase prompts, each building on the previous. Phases 1–4
-are implemented locally; Phases 5–17 remain planned:
+The project has 17 phase prompts, each building on the previous. Phases 1–5
+are implemented locally; Phases 6–17 remain planned:
 
 | Phase | Focus           | Key Deliverables                                         |
 | ----- | --------------- | -------------------------------------------------------- |
@@ -156,36 +157,93 @@ data untouched and unowned.
 dev client (http://localhost:5173), which proxies `/api` to the server. Open
 the client URL to log in, then create, open, rename, delete, and send persistent
 conversations alongside the retained health status. The account panel provides
-logout and own-password change. Set `LLAMA_BASE_URL` to a llama.cpp server root
-(for example `http://127.0.0.1:8080`) before starting generation; without it,
-health, login, conversation CRUD, and the UI still boot but model/generation
-routes return `PROVIDER_UNAVAILABLE`. Production identity comes only from the
-server-side session; `LOCAL_USER_ID` is never accepted from request input and is
-resolved only by the explicit adoption CLI.
+logout and own-password change. On first boot with no `_system/providers.json`,
+set `LLAMA_BASE_URL` to a llama.cpp server root (for example
+`http://127.0.0.1:8080`) and optionally `LLAMA_API_KEY` to bootstrap one `local`
+provider. After that, the file is authoritative; edit it and restart to change
+providers. Without any configured provider, health, login, conversation CRUD,
+and the UI still boot but model/generation routes return `PROVIDER_UNAVAILABLE`.
+See [Provider configuration](#provider-configuration-phase-5). Production identity
+comes only from the server-side session; `LOCAL_USER_ID` is never accepted from
+request input and is resolved only by the explicit adoption CLI.
 
 ### Configuration
 
 One module (`server/src/config.ts`) validates the environment once at boot and
 fails fast with a clear message. Supported variables (see `.env.example`):
 
-| Variable                 | Default                      | Meaning                                                                                                       |
-| ------------------------ | ---------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `PORT`                   | `3000`                       | HTTP port (`0` = ephemeral, used by `verify`)                                                                 |
-| `DATA_DIR`               | `./data`                     | Persistent boundary for canonical accounts, Markdown, sidecars, deletion marks, sessions, and derived indexes |
-| `LOCAL_USER_ID`          | fixed UUID in `.env.example` | Legacy directory id used only by explicit `user:create --adopt-local-data`; never request identity            |
-| `NODE_ENV`               | `development`                | `development` \| `test` \| `production`; production adds the Secure cookie flag                               |
-| `LOG_LEVEL`              | `info`                       | `debug` \| `info` \| `warn` \| `error`                                                                        |
-| `REGISTRATION_MODE`      | `closed`                     | `closed` \| `open`; open registration does not implicitly authenticate                                        |
-| `SESSION_ABSOLUTE_TTL`   | `604800000`                  | Absolute session lifetime in ms (7 days; max `2147483647`)                                                    |
-| `SESSION_IDLE_TTL`       | `86400000`                   | Idle session lifetime in ms (1 day; slides on authenticated use)                                              |
-| `LLAMA_BASE_URL`         | unset                        | llama.cpp server root; enables the server-side provider                                                       |
-| `LLAMA_API_KEY`          | unset                        | Optional bearer credential, used only by the server                                                           |
-| `PROVIDER_TIMEOUT_MS`    | `120000`                     | Upstream and generation deadline (max `2147483647`)                                                           |
-| `DEFAULT_CONTEXT_TOKENS` | `4096`                       | Required UNVERIFIED-provider fallback for exact initial prompt budgeting                                      |
-| `MAX_OUTPUT_TOKENS`      | `2048`                       | `max_tokens` sent on each chat completion                                                                     |
-| `GENERATION_TTL_MS`      | `3600000`                    | Terminal-only housekeeping retention (max `2147483647`; canonical Phase 2/6 setting)                          |
-| `GENERATION_CAP`         | `100`                        | Maximum accepted records plus reversible reservations; full submissions return 409 without eviction           |
-| `SSE_HEARTBEAT_MS`       | `15000`                      | Heartbeat interval, capped at the contract maximum                                                            |
+| Variable                       | Default                      | Meaning                                                                                                        |
+| ------------------------------ | ---------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `PORT`                         | `3000`                       | HTTP port (`0` = ephemeral, used by `verify`)                                                                  |
+| `DATA_DIR`                     | `./data`                     | Persistent boundary for canonical accounts, Markdown, sidecars, deletion marks, sessions, and derived indexes  |
+| `LOCAL_USER_ID`                | fixed UUID in `.env.example` | Legacy directory id used only by explicit `user:create --adopt-local-data`; never request identity             |
+| `NODE_ENV`                     | `development`                | `development` \| `test` \| `production`; production adds the Secure cookie flag                                |
+| `LOG_LEVEL`                    | `info`                       | `debug` \| `info` \| `warn` \| `error`                                                                         |
+| `REGISTRATION_MODE`            | `closed`                     | `closed` \| `open`; open registration does not implicitly authenticate                                         |
+| `SESSION_ABSOLUTE_TTL`         | `604800000`                  | Absolute session lifetime in ms (7 days; max `2147483647`)                                                     |
+| `SESSION_IDLE_TTL`             | `86400000`                   | Idle session lifetime in ms (1 day; slides on authenticated use)                                               |
+| `LLAMA_BASE_URL`               | unset                        | Missing-file bootstrap URL for one `local` provider; ignored once `providers.json` exists                      |
+| `LLAMA_API_KEY`                | unset                        | Optional bootstrap bearer credential, used only by the server and stored in the secret-bearing file            |
+| `PROVIDER_TIMEOUT_MS`          | `120000`                     | Legacy/`local` bootstrap deadline (max `2147483647`); each file entry also sets `timeoutMs`                    |
+| `PROVIDER_DISCOVERY_TTL_MS`    | `30000`                      | Per-provider discovery-cache TTL; stale-while-revalidate and manual refresh remain explicit                    |
+| `DEFAULT_CONTEXT_TOKENS`       | `4096`                       | Fallback when config/discovery context length is absent or UNVERIFIED                                          |
+| `MAX_OUTPUT_TOKENS`            | `2048`                       | `max_tokens` sent on each chat completion                                                                      |
+| `ALLOW_PRIVATE_PROVIDER_HOSTS` | `true`                       | Allows local/private providers; `false` blocks loopback/RFC1918/unique-local/CGNAT; metadata is always blocked |
+| `PROVIDER_HOST_ALLOWLIST`      | unset                        | Optional comma-separated hostnames/IPs; every resolved address is still checked at request time                |
+| `GENERATION_TTL_MS`            | `3600000`                    | Terminal-only housekeeping retention (max `2147483647`; canonical Phase 2/6 setting)                           |
+| `GENERATION_CAP`               | `100`                        | Maximum accepted records plus reversible reservations; full submissions return 409 without eviction            |
+| `SSE_HEARTBEAT_MS`             | `15000`                      | Heartbeat interval, capped at the contract maximum                                                             |
+
+### Provider configuration (Phase 5)
+
+Provider configuration lives in `DATA_DIR/_system/providers.json`. The canonical
+format is an array (a `{ "providers": [...] }` wrapper is also accepted). Every
+entry requires `id`, `name`, `kind: "openai-compatible"`, `baseUrl`, `timeoutMs`,
+and a `capabilities` object; `apiKey`, capability flags, and `contextTokens` are
+optional as shown:
+
+```json
+[
+  {
+    "id": "local",
+    "name": "Local",
+    "kind": "openai-compatible",
+    "baseUrl": "http://127.0.0.1:8080",
+    "apiKey": "replace-with-the-local-secret",
+    "timeoutMs": 120000,
+    "capabilities": {
+      "vision": false,
+      "reasoning": false,
+      "tools": false,
+      "requestTokenCount": false
+    }
+  }
+]
+```
+
+**This file contains plaintext provider secrets.** It is written with mode
+`0600`; never commit it, expose it through an API, or share it in logs. Backups
+of `data/` must be treated as secret because they include `providers.json` and
+its API keys. API responses contain only non-sensitive provider/model DTOs.
+
+- If the file is missing, startup atomically bootstraps one `local` entry from
+  `LLAMA_BASE_URL`/`LLAMA_API_KEY`. If no legacy URL is set, it writes an empty
+  authoritative array. Once the file exists—including when it is empty or
+  malformed—environment variables are not used as a fallback.
+- Entries are validated independently at load. Invalid, duplicate, or
+  endpoint-rejected entries are disabled and logged without crashing startup or
+  leaking secrets. Discovery is lazy, so an unreachable provider does not prevent
+  startup. Edit the file and restart; admin editing routes/UI arrive in Phase 9.
+- Model identity is the opaque pair `(providerId, modelId)`. Discovery has a
+  per-provider TTL (`PROVIDER_DISCOVERY_TTL_MS`, default 30 seconds), explicit
+  manual refresh, stale-while-revalidate, and last-good stale lists. A provider
+  that never succeeds is `unavailable` with an empty list; a successful empty
+  list is `ready`.
+- Endpoints allow only HTTP(S), with no URL credentials, query, or fragment.
+  `ALLOW_PRIVATE_PROVIDER_HOSTS` defaults to `true` for local llama.cpp;
+  `PROVIDER_HOST_ALLOWLIST` optionally restricts hosts/IPs. Link-local and cloud
+  metadata ranges are always blocked. Every request resolves and checks every
+  DNS answer, pins a fresh connection to a checked address, and refuses redirects.
 
 The server binds to loopback (`127.0.0.1`) only — ChatDS is local-first and
 single-process.
@@ -261,53 +319,77 @@ authoritative.
 
 #### Models and generation
 
-- `GET /api/models` → `{ "models": [{ "id", "contextLength"? }] }`. Discovery is
-  server-side and upstream-only fields are stripped.
-- `POST /api/generations` with exactly
-  `{ "conversationId", "model", "content" }` → `202` with exactly
-  `{ "generationId", "userMessageId", "assistantMessageId" }`.
+- `GET /api/providers` requires authentication and returns
+  `{ "providers": [{ "id", "name", "status", "capabilities", "capabilitySources" }] }`.
+  It never returns `baseUrl`, `apiKey`, or other credentials.
+- `GET /api/models` requires authentication and returns provider groups:
+  `{ "providers": [{ "providerId", "providerName", "status", "stale", "models": [{ "id", "contextLength"? }] }] }`.
+  Status is `ready`, `stale`, `unavailable`, or `disabled`; stale groups retain
+  their last-good models, while never-successful providers have an empty list.
+  Upstream-only fields are stripped. Embedders without a registry retain the
+  legacy flat `{ "models": [...] }` response; an actually empty production
+  registry returns `PROVIDER_UNAVAILABLE`.
+- `POST /api/generations` accepts `{ "conversationId", "providerId"?, "model", "content" }`
+  and returns `202` with exactly
+  `{ "generationId", "userMessageId", "assistantMessageId" }`. `providerId` defaults
+  to `local` only for Phase 3/4 compatibility; the Phase 5 client sends it explicitly.
   The legacy Phase 2 `{ "model", "messages" }` shape is not accepted by the
-  production Phase 3/4 owner-scoped manager.
-- Admission holds the conversation lock through parent/active/model validation,
+  production owner-scoped manager, and unknown fields are rejected.
+- Admission holds the conversation lock through parent/active/pair validation,
   cap-queue revalidation, reversible reservation, durable user append, exact
-  prompt assembly/truncation/budgeting, and in-memory acceptance. The server
-  attempts `202` after lock release and only then starts provider work. A lost
-  response does not cancel accepted process-local work.
-- Definitive pre-append failures use `details.persistence: "none"`. This includes
-  schema/body-parser errors, missing/malformed parents, `409 GENERATION_IN_PROGRESS`,
-  `409 GENERATION_CAPACITY`, and model/provider discovery failures. A full
-  submission never evicts a victim. Model discovery refreshes once on a miss and
-  is checked again immediately before dispatch.
+  prompt assembly/truncation/budgeting, and in-memory acceptance. The pair is
+  validated before cap queue/reservation/append, refreshed exactly once on a miss,
+  and checked again immediately before dispatch. Model/provider errors take
+  precedence over capacity. The server attempts `202` after lock release and only
+  then starts provider work. A lost response does not cancel accepted work.
+- Definitive pre-append failures use `details.persistence: "none"` and cause no
+  cap or canonical-append side effect. This includes schema/body-parser errors,
+  missing/malformed parents, `409 GENERATION_IN_PROGRESS`,
+  `409 GENERATION_CAPACITY`, `PROVIDER_NOT_FOUND`, `MODEL_NOT_FOUND`,
+  `ENDPOINT_NOT_ALLOWED`, and discovery failures. A full submission never evicts
+  a victim. Post-acceptance invalidation sends no new external call and becomes
+  guarded terminal `failed` with the actual safe error and preserved valid partial
+  output—never a post-`202` HTTP 400.
 - Initial budget exhaustion returns `422 CONTEXT_TOO_LARGE` before acceptance or
   provider call with `details: { "persistence": "user-appended", "userMessageId" }`.
   The user remains durable and unanswered; no assistant/tool block, accepted
   record, reservation, or generation terminal event is created.
-- `GET /api/generations/:id` returns the explicit current-process snapshot.
+- `GET /api/generations/:id` returns the explicit current-process snapshot;
+  pair-aware snapshots add `providerId` and safe `error` fields.
   `POST /api/generations/:id/cancel` accepts an empty JSON body and waits for the
   canonical terminal disposition. `GET /api/generations/:id/stream` uses the
   required SSE headers and heartbeats; disconnect cleanup never cancels work.
 
-Phase 3/4 snapshots, acceptance, cap reservations, and observation queues are
+Phase 3–5 snapshots, acceptance, cap reservations, and observation queues are
 process-local and owner-scoped. There is no durable lost-`202` recovery, replay cursor,
-`commitPending`, WAL, `evictedAt`, or `latestAttempt` in this phase.
+`commitPending`, WAL, `evictedAt`, or `latestAttempt` in these phases.
 
 #### Prompt assembly and minimal UI
 
 Initial prompts come from canonical storage only: all system messages first,
 then user/assistant bodies in order. Reasoning, empty assistants, and every
 canonical tool block are omitted; omitted tools have zero prompt cost and are
-never flattened into other messages or replayed. Live tool execution and live
-settings-write APIs are not implemented through Phase 4.
+never flattened into other messages or replayed, even when the provider or tool
+capability changes. Live tool execution and live settings-write APIs are not
+implemented through Phase 5.
 
-The provider and budget share the exact request serializer. Because live
-context-length and request-counting evidence is UNVERIFIED, the budget is
-`DEFAULT_CONTEXT_TOKENS - MAX_OUTPUT_TOKENS` and the count is exactly
-`ceil(UTF8ByteLength(exactSerializedRequestBody) / 3)`. Only the oldest eligible
-non-system history is dropped in memory.
+The provider and budget share the exact request serializer. Request-level
+counting requires explicit config `capabilities.requestTokenCount: true`, an
+exact-body adapter, and verified Phase 5 evidence; generic tokenize/probe
+evidence never qualifies. Absent, false, unknown, UNVERIFIED, missing-adapter,
+and invalid-counter cases all use exactly
+`ceil(UTF8ByteLength(exactSerializedRequestBody) / 3)`. Current live notes are
+UNVERIFIED, so this fallback is mandatory. Context length comes only from
+verified config/discovery records; otherwise the budget is
+`DEFAULT_CONTEXT_TOKENS - MAX_OUTPUT_TOKENS`. The complete exact body is checked
+before acceptance and again at dispatch. Only the oldest eligible non-system
+history is dropped in memory.
 
 The minimal UI supports login/open-registration/logout/own-password change and
 conversation list/create/open/rename/delete/send, with canonical reload after
-acceptance/terminal transitions. One shared fetch wrapper supplies same-origin
+acceptance/terminal transitions. Its model selector groups by provider, shows
+stale/unavailable/disabled states, and allows provider/model switching in the
+middle of a conversation without rewriting history. One shared fetch wrapper supplies same-origin
 credentials and mutation CSRF tokens; protected 401 responses return the client
 to login. Private conversation UI is not rendered while auth state is `unknown`
 or `unauthenticated`. Definite pre-append errors restore the draft for explicit
@@ -321,27 +403,28 @@ live llama.cpp server. Live provider behavior remains **UNVERIFIED**; see
 
 ### Scripts
 
-| Script               | What it does                                                          |
-| -------------------- | --------------------------------------------------------------------- |
-| `dev`                | Run dev server + dev client together                                  |
-| `dev:server`         | API server with Node watch reload (`node --watch --import tsx`)       |
-| `dev:client`         | Vite dev client with `/api` proxy                                     |
-| `build`              | Build client (Vite) and server (esbuild bundle) into `dist/`          |
-| `start`              | Run the built server (`node dist/server/index.js`)                    |
-| `preview`            | Serve the built client (Vite preview, `/api` proxied)                 |
-| `test`               | Run the Vitest suite (server, shared, client)                         |
-| `test:watch`         | Vitest in watch mode                                                  |
-| `typecheck`          | Strict TypeScript check across all projects                           |
-| `lint`               | ESLint 9 flat config                                                  |
-| `format`             | Prettier write                                                        |
-| `format:check`       | Prettier check (CI gate)                                              |
-| `probe:provider`     | Run the gated, sanitized live provider probe                          |
-| `user:create`        | Create a user/admin; password only from interactive prompt or stdin   |
-| `index:rebuild`      | Rebuild every account's derived index from canonical Markdown         |
-| `verify:auth`        | Real CLI/login/conversation/SSE/isolation/logout/disabled-user check  |
-| `verify:generation`  | Real in-process HTTP/SSE generation/reconnect/cancel check            |
-| `verify:persistence` | Authenticated create/generate/restart/rebuild/corruption/delete check |
-| `verify`             | Production + auth + generation/SSE + persistence + dev smoke          |
+| Script               | What it does                                                             |
+| -------------------- | ------------------------------------------------------------------------ |
+| `dev`                | Run dev server + dev client together                                     |
+| `dev:server`         | API server with Node watch reload (`node --watch --import tsx`)          |
+| `dev:client`         | Vite dev client with `/api` proxy                                        |
+| `build`              | Build client (Vite) and server (esbuild bundle) into `dist/`             |
+| `start`              | Run the built server (`node dist/server/index.js`)                       |
+| `preview`            | Serve the built client (Vite preview, `/api` proxied)                    |
+| `test`               | Run the Vitest suite (server, shared, client)                            |
+| `test:watch`         | Vitest in watch mode                                                     |
+| `typecheck`          | Strict TypeScript check across all projects                              |
+| `lint`               | ESLint 9 flat config                                                     |
+| `format`             | Prettier write                                                           |
+| `format:check`       | Prettier check (CI gate)                                                 |
+| `probe:provider`     | Run the gated, sanitized live provider probe                             |
+| `user:create`        | Create a user/admin; password only from interactive prompt or stdin      |
+| `index:rebuild`      | Rebuild every account's derived index from canonical Markdown            |
+| `verify:auth`        | Real CLI/login/conversation/SSE/isolation/logout/disabled-user check     |
+| `verify:providers`   | Real auth + two providers + A→B/discovery/stale/SSRF check               |
+| `verify:generation`  | Real in-process HTTP/SSE generation/reconnect/cancel check               |
+| `verify:persistence` | Authenticated create/generate/restart/rebuild/corruption/delete check    |
+| `verify`             | Production + auth + providers + generation/SSE + persistence + dev smoke |
 
 `dev:server` uses Node's built-in watch mode with `tsx` loaded through
 `--import`, replacing the former `tsx watch` command that could not start its
@@ -363,22 +446,26 @@ npm run preview  # built client on http://localhost:4173 (proxies /api)
 ```bash
 npm test           # Unit + real HTTP/SSE + client (jsdom) tests
 npm run test:watch # Watch mode
-npm run verify     # Production + auth + generation/SSE + persistence + direct dev smoke
+npm run verify     # Production + auth + providers + generation/SSE + persistence + dev smoke
 npm run verify:auth # Real CLI → login → conversation/SSE → isolation/logout/disable flow
+npm run verify:providers # Real two-provider/A→B/discovery/stale/SSRF flow
 npm run verify:persistence # Authenticated canonical restart/rebuild/corruption/delete flow
 npm run index:rebuild      # Rebuild every account's derived index using configured DATA_DIR
 npm run probe:provider     # Optional live probe; skipped when LLAMA_BASE_URL is unset
 ```
 
 End-to-end Playwright tests are introduced in Phase 6; no Playwright project
-dependency is added through Phase 4. Invariants INV-01…INV-17 and INV-29 are
+dependency is added through Phase 5. Invariants INV-01…INV-19 and INV-29 are
 covered by tests named with their invariant id; see
 [ARCHITECTURE.md](ARCHITECTURE.md) for the mapping. Phase 4 tests enumerate the
 actual protected/mutation route inventory, cross-user isolation, disabled and
 revoked users, fixation rotation, absolute/idle expiry, role changes, open/closed
 registration, concurrent username uniqueness, secret-free responses/logs, CLI
 adoption/default behavior, request-derived identity source checks, CSRF failures,
-cancellation/completion races, and rate-limit windows/`Retry-After`. Format tests
+cancellation/completion races, and rate-limit windows/`Retry-After`. Phase 5 adds
+named pair-validation/cap-ordering/dispatch, discovery/cache, capability/counting,
+SSRF/rebinding/redirect, secret non-exposure, and real two-provider verification.
+Format tests
 include fast-check properties and 2,341 exhaustive valid body models; phase
 verification also runs the complete suite ten times to check for flakiness. The deterministic provider is an in-process HTTP test double, not
 a claim about a live llama.cpp server. See [docs/provider-notes.md](docs/provider-notes.md)
@@ -439,17 +526,19 @@ data/
     ├── sessions/<sha256>.json       # Disposable server-side session; hashed token name
     ├── generations/<uuid>.json      # Generation checkpoints (Phase 6; not implemented)
     ├── generations/<uuid>.wal.jsonl # fsynced output WAL (Phase 6; not implemented)
-    ├── providers.json               # Provider configuration (Phase 5; contains secrets)
+    ├── providers.json               # Canonical provider configuration + plaintext secrets (0600)
     ├── settings.json                # Admin settings (Phase 9)
     └── audit/                       # Admin audit log (Phase 9)
 ```
 
 **Backup**: Back up the entire `data/` directory and treat it as confidential,
-especially canonical `user.json` password hashes and disposable session records.
+especially canonical `user.json` password hashes, disposable session records,
+and **`_system/providers.json`, which contains plaintext provider API keys**.
 Per-user `index/` directories and `_system/users.index.json` are derived and
 optional in a backup because they can be rebuilt from canonical accounts and
-Markdown; canonical accounts, Markdown, deletion marks, and sidecars must be
-preserved. Sessions can be deleted to log everyone out.
+Markdown; canonical accounts, Markdown, deletion marks, sidecars, and provider
+configuration must be preserved. Sessions can be deleted to log everyone out.
+Protect provider backups with the same care as the live secret-bearing file.
 
 **Current durability and scope limits**:
 
@@ -502,11 +591,11 @@ preserved. Sessions can be deleted to log everyone out.
 
 ## Security
 
-Phases 1–4 currently provide canonical errors, strict request validation,
+Phases 1–5 currently provide canonical errors, strict request validation,
 explicit DTOs, loopback-only binding, structured log redaction, server-only
-provider credentials, normalized provider failures, SSE observation that does
-not cancel on disconnect, centralized safe paths, and fail-closed canonical
-deletion. Phase 4 adds canonical per-user accounts, validated case-insensitive
+provider credentials, normalized provider failures, authoritative provider/model
+pairs, SSRF-guarded transport, SSE observation that does not cancel on
+disconnect, centralized safe paths, and fail-closed canonical deletion. Phase 4 adds canonical per-user accounts, validated case-insensitive
 unique usernames, Argon2id via the maintained `argon2` dependency, hashed
 server-side session tokens, secure cookie flags, absolute/idle expiry,
 login/password rotation, logout, own-password change with current-password
@@ -522,10 +611,16 @@ inventory so future routes cannot omit auth/CSRF, and check that password
 hashes, raw session tokens, CSRF secrets, and provider credentials do not appear
 in responses or logs.
 
+Phase 5 validates provider URLs at config load and again at request time, checks
+every resolved DNS answer, pins fresh connections to checked addresses, enforces
+private-host/allowlist policy, always blocks link-local/cloud metadata targets,
+and refuses redirects. These controls apply to discovery and chat traffic; safe
+`ENDPOINT_NOT_ALLOWED`, `PROVIDER_ERROR`, and `PROVIDER_TIMEOUT` mappings do not
+expose URLs, credentials, or upstream bodies.
+
 The following features are **planned, not yet implemented**:
 
 - Admin user-management UI/routes, email reset/verification, and OAuth
-- SSRF protection for provider endpoints (Phase 5)
 - Durable generation checkpoints/WAL/replay/recovery (Phase 6)
 - Content sniffing for file uploads (Phase 11)
 - Strict CSP headers, comprehensive security hardening, and non-auth/generation

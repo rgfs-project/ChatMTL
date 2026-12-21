@@ -59,6 +59,8 @@ interface DiscoveryCache {
   lastGood: ModelInfo[] | null;
   lastSuccessAt: number | null;
   expiresAt: number | null;
+  /** Set by every failed refresh, even when the previous TTL has not elapsed. */
+  stale: boolean;
   refresh: Promise<void> | null;
   lastError: AppError | null;
 }
@@ -90,6 +92,7 @@ function emptyCache(): DiscoveryCache {
     lastGood: null,
     lastSuccessAt: null,
     expiresAt: null,
+    stale: false,
     refresh: null,
     lastError: null,
   };
@@ -285,6 +288,7 @@ export class ProviderRegistry {
   private fresh(record: RegisteredProvider): boolean {
     return (
       record.cache.lastGood !== null &&
+      !record.cache.stale &&
       record.cache.lastSuccessAt !== null &&
       record.cache.expiresAt !== null &&
       this.now() < record.cache.expiresAt
@@ -348,9 +352,11 @@ export class ProviderRegistry {
         record.cache.lastGood = models;
         record.cache.lastSuccessAt = succeededAt;
         record.cache.expiresAt = succeededAt + this.discoveryTtlMs;
+        record.cache.stale = false;
         record.cache.lastError = null;
       } catch (error) {
         const safe = asAppError(error);
+        record.cache.stale = true;
         record.cache.lastError = safe;
         throw safe;
       } finally {
