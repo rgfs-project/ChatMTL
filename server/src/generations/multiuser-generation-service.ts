@@ -19,6 +19,8 @@ import {
   type StartPersistentOptions,
 } from './persistent-generation-manager';
 import { KeyedLock } from '../storage/lock';
+import { DurableGenerationStore } from './durable-store';
+import { assertRecoveryArtifactInventory, classifyRecoveryInventory } from './recovery';
 
 export interface MultiUserGenerationServiceOptions extends Omit<
   PersistentGenerationManagerOptions,
@@ -35,16 +37,61 @@ export class MultiUserGenerationService implements PersistentGenerationRouteServ
   private readonly managerOptions: Omit<PersistentGenerationManagerOptions, 'storage'>;
   private readonly managers = new Map<string, PersistentGenerationManager>();
   private readonly managerLocks = new KeyedLock();
+  private initialization: Promise<void> | null = null;
 
   constructor(options: MultiUserGenerationServiceOptions) {
     const { conversations, ...managerOptions } = options;
     this.conversations = conversations;
     this.managerOptions = managerOptions;
     this.coordinator = managerOptions.coordinator ?? new GenerationCapCoordinator();
+    if (managerOptions.durable === true && this.coordinator.durableStore === undefined) {
+      this.coordinator.durableStore = managerOptions.durableStore ?? new DurableGenerationStore({
+        paths: conversations.paths,
+        logger: managerOptions.logger,
+        now: managerOptions.now,
+        walMaxBytes: managerOptions.walMaxBytes,
+        faultHooks: managerOptions.faultHooks,
+      });
+    }
   }
 
-  async initialize(): Promise<void> {
-    await this.conversations.initialize();
+  initialize(): Promise<void> {
+    this.initialization ??= (async () => {
+      await this.conversations.initialize();
+      const store = this.coordinator.durableStore;
+      if (store === undefined) return;
+      await store.initialize();
+      const startupNow = this.managerOptions.now?.() ?? Date.now();
+      const checkpointIds = await store.listCheckpointIds();
+      const walIds = await store.listWalIds();
+      assertRecoveryArtifactInventory(checkpointIds, walIds);
+      const managers: PersistentGenerationManager[] = [];
+      for (const userId of await this.conversations.listUserIds()) {
+        managers.push(await this.managerFor(userId));
+      }
+      const entries: Array<{
+        manager: PersistentGenerationManager;
+        evidence: Awaited<ReturnType<PersistentGenerationManager['collectRecoveryEvidence']>>[number];
+      }> = [];
+      // Pass 1 completes for every owner before any pass-2 mutation.
+      for (const manager of managers) {
+        for (const evidence of await manager.collectRecoveryEvidence(startupNow)) {
+          entries.push({ manager, evidence });
+        }
+      }
+      const plans = classifyRecoveryInventory(
+        entries.map((entry) => entry.evidence),
+        {
+          startupNow,
+          retentionMs: this.managerOptions.retentionMs ?? 3_600_000,
+        },
+      );
+      for (const [index, plan] of plans.entries()) {
+        const entry = entries[index];
+        if (entry !== undefined) await entry.manager.applyRecoveryPlan(plan, startupNow);
+      }
+    })();
+    return this.initialization;
   }
 
   get ready(): Promise<void> {
@@ -121,6 +168,15 @@ export class MultiUserGenerationService implements PersistentGenerationRouteServ
     observer: GenerationObserver,
   ): Promise<GenerationObservation> {
     return (await this.managerFor(userId)).observe(generationId, observer);
+  }
+
+  async observeWithCursor(
+    userId: string,
+    generationId: string,
+    observer: GenerationObserver,
+    lastEventId?: number,
+  ): Promise<GenerationObservation> {
+    return (await this.managerFor(userId)).observeWithCursor(generationId, observer, lastEventId);
   }
 
   async terminalEvent(userId: string, generationId: string): Promise<GenerationSseEvent> {

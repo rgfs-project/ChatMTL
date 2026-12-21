@@ -9,6 +9,7 @@ import {
   PROVIDER_DEFAULTS,
   resolveAuthSettings,
   resolveGenerationSettings,
+  resolvePhase6GenerationSettings,
   resolveProviderSecuritySettings,
   resolveProviderSettings,
   type AppConfig,
@@ -41,6 +42,7 @@ export function createCompositionRoot(config: AppConfig, logger: Logger): Compos
   const providerSettings = resolveProviderSettings(config);
   const providerSecurity = resolveProviderSecuritySettings(config);
   const generationSettings = resolveGenerationSettings(config);
+  const phase6Settings = resolvePhase6GenerationSettings(config);
   const authSettings = resolveAuthSettings(config);
   const paths = new DataPaths(config.DATA_DIR);
   const policy = createSsrfPolicy({
@@ -76,6 +78,10 @@ export function createCompositionRoot(config: AppConfig, logger: Logger): Compos
     defaultContextTokens,
     retentionMs: generationSettings.retentionMs,
     cap: generationSettings.cap,
+    durable: true,
+    walMaxBytes: phase6Settings.walMaxBytes,
+    checkpointMs: phase6Settings.checkpointMs,
+    replayEvents: phase6Settings.replayEvents,
   });
   users.setPrivilegeChangeHandler(async (change) => {
     if (!isPromotion(change)) await sessions.revokeAllUser(change.current.id);

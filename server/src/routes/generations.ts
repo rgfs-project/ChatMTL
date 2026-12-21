@@ -185,21 +185,8 @@ export function createGenerationRouter(
     let heartbeat: ReturnType<typeof setInterval> | null = null;
     let cleanedUp = false;
     let observing = false;
-
-    const observer: GenerationObserver = {
-      send(event) {
-        if (res.writableEnded) return;
-        try {
-          res.write(formatSseEvent(event));
-          if (event.event === 'terminal') {
-            cleanup();
-            res.end();
-          }
-        } catch {
-          cleanup();
-        }
-      },
-    };
+    let initialOpen = false;
+    const pending: GenerationSseEvent[] = [];
 
     const cleanup = () => {
       if (cleanedUp) return;
@@ -212,9 +199,47 @@ export function createGenerationRouter(
       if (observing) manager.unobserve(userId, id, observer);
     };
 
+    const writeEvent = (event: GenerationSseEvent): boolean => {
+      if (res.writableEnded) return false;
+      try {
+        res.write(formatSseEvent(event));
+        if (event.event === 'terminal') {
+          cleanup();
+          res.end();
+          return false;
+        }
+        return true;
+      } catch {
+        cleanup();
+        return false;
+      }
+    };
+
+    const observer: GenerationObserver = {
+      send(event) {
+        // The attach's control/replay envelope is always written first. Live
+        // queues drain only after that envelope and any replayed suffix.
+        if (!initialOpen) {
+          pending.push(event);
+          return;
+        }
+        writeEvent(event);
+      },
+    };
+
     try {
+      const rawCursor = req.header('Last-Event-ID');
+      let cursor: number | undefined;
+      if (rawCursor !== undefined) {
+        const text = rawCursor.trim();
+        cursor = /^(0|[1-9][0-9]*)$/.test(text) ? Number(text) : -1;
+        if (!Number.isSafeInteger(cursor)) cursor = -1;
+      }
       // Ownership and record existence are established before SSE headers.
-      const observation = await manager.observe(userId, id, observer);
+      const observation =
+        manager.observeWithCursor === undefined
+          ? await manager.observe(userId, id, observer)
+          : await manager.observeWithCursor(userId, id, observer, cursor);
       observing = true;
       res.status(200);
       res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -224,13 +249,19 @@ export function createGenerationRouter(
       res.removeHeader('Content-Encoding');
       res.flushHeaders();
 
-      res.write(formatSseEvent(observation.snapshotEvent));
-      if (observation.terminal) {
-        res.write(formatSseEvent(await manager.terminalEvent(userId, id)));
-        cleanup();
-        res.end();
+      const initial = observation.events ?? [observation.snapshotEvent];
+      for (const event of initial) {
+        if (!writeEvent(event)) return;
+      }
+      if (observation.terminal && observation.events === undefined) {
+        writeEvent(await manager.terminalEvent(userId, id));
         return;
       }
+      initialOpen = true;
+      for (const event of pending.splice(0)) {
+        if (!writeEvent(event)) return;
+      }
+      if (res.writableEnded) return;
 
       heartbeat = setInterval(() => {
         if (res.writableEnded) {

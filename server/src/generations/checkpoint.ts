@@ -493,7 +493,7 @@ export function validateCheckpointRecordClass(
       value.terminalEventId === undefined ||
       value.terminalAt === undefined ||
       value.eventIdHighWater < value.terminalEventId ||
-      (value.outcome === undefined && value.recoveryIntent === undefined)
+      (value.outcome === undefined && value.recoveryIntent === undefined && value.noWriteCause === undefined)
     ) {
       throw new CheckpointValidationError('Terminal checkpoint lacks required durable metadata');
     }

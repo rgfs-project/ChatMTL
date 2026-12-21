@@ -88,6 +88,9 @@ const EnvSchema = z.object({
   GENERATION_TTL_MS: optionalRetentionMs.optional(),
   GENERATION_CAP: optionalPositiveInt.optional(),
   SSE_HEARTBEAT_MS: optionalPositiveInt.max(15_000).optional(),
+  GENERATION_WAL_MAX_BYTES: z.coerce.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  GENERATION_CHECKPOINT_MS: optionalTimerMs.optional(),
+  SSE_REPLAY_EVENTS: z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
   REGISTRATION_MODE: z.enum(['closed', 'open']).optional(),
   SESSION_ABSOLUTE_TTL: optionalTimerMs.optional(),
   SESSION_IDLE_TTL: optionalTimerMs.optional(),
@@ -113,6 +116,26 @@ export interface GenerationSettings {
   retentionMs: number;
   cap: number;
   heartbeatMs: number;
+}
+
+export const PHASE6_GENERATION_DEFAULTS = {
+  walMaxBytes: 64 * 1024 * 1024,
+  checkpointMs: 1000,
+  replayEvents: 2000,
+} as const;
+
+export interface Phase6GenerationSettings {
+  walMaxBytes: number;
+  checkpointMs: number;
+  replayEvents: number;
+}
+
+export function resolvePhase6GenerationSettings(config: AppConfig): Phase6GenerationSettings {
+  return {
+    walMaxBytes: config.GENERATION_WAL_MAX_BYTES ?? PHASE6_GENERATION_DEFAULTS.walMaxBytes,
+    checkpointMs: config.GENERATION_CHECKPOINT_MS ?? PHASE6_GENERATION_DEFAULTS.checkpointMs,
+    replayEvents: config.SSE_REPLAY_EVENTS ?? PHASE6_GENERATION_DEFAULTS.replayEvents,
+  };
 }
 
 export interface AuthSettings {

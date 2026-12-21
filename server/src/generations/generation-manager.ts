@@ -43,6 +43,8 @@ export interface GenerationObserver {
 export interface GenerationObservation {
   snapshotEvent: GenerationSseEvent;
   terminal: boolean;
+  /** Phase 6 ordered initial queue; legacy adapters omit it. */
+  events?: GenerationSseEvent[];
 }
 
 interface GenerationRecord {

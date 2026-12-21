@@ -99,6 +99,7 @@ export class DurableGenerationStore {
   private readonly now: () => number;
   private readonly faultHooks: DurableFaultHooks;
   private readonly locks = new KeyedLock();
+  private initialization: Promise<void> | null = null;
 
   constructor(options: DurableStoreOptions) {
     this.paths = options.paths;
@@ -111,9 +112,12 @@ export class DurableGenerationStore {
     }
   }
 
-  async initialize(): Promise<void> {
-    await mkdir(this.paths.generationsDirectory(), { recursive: true, mode: 0o700 });
-    await this.cleanupTempFiles();
+  initialize(): Promise<void> {
+    this.initialization ??= (async () => {
+      await mkdir(this.paths.generationsDirectory(), { recursive: true, mode: 0o700 });
+      await this.cleanupTempFiles();
+    })();
+    return this.initialization;
   }
 
   withGenerationLock<T>(generationId: string, operation: () => Promise<T> | T): Promise<T> {
@@ -195,6 +199,31 @@ export class DurableGenerationStore {
       incompleteTail: decoded.incompleteTail,
       bytes,
     };
+  }
+
+  async truncateWalTail(generationId: string): Promise<void> {
+    return this.withGenerationLock(generationId, () => this.truncateWalTailLocked(generationId));
+  }
+
+  async truncateWalTailLocked(generationId: string): Promise<void> {
+    const target = this.walPath(generationId);
+    let bytes: Buffer;
+    try {
+      bytes = await readFile(target);
+    } catch (error) {
+      if (missing(error)) return;
+      throw error;
+    }
+    const decoded = decodeWalBytes(bytes);
+    const tailLength = decoded.incompleteTailBytes?.byteLength ?? Buffer.byteLength(decoded.incompleteTail);
+    if (tailLength === 0) return;
+    const handle = await open(target, 'r+');
+    try {
+      await handle.truncate(decoded.completeBytes);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
   }
 
   /** Validate checkpoint evidence against the complete WAL prefix it claims. */

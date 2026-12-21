@@ -30,6 +30,12 @@ export interface GenerationObservationService {
     generationId: string,
     observer: GenerationObserver,
   ): GenerationObservation | Promise<GenerationObservation>;
+  observeWithCursor?(
+    userId: string,
+    generationId: string,
+    observer: GenerationObserver,
+    lastEventId?: number,
+  ): GenerationObservation | Promise<GenerationObservation>;
   terminalEvent(
     userId: string,
     generationId: string,
@@ -140,5 +146,15 @@ export class SingleUserPersistentGenerationService
   ): Promise<PersistentGenerationCreated> {
     this.assertOwner(userId);
     return this.persistentManager.startConversation(input, options);
+  }
+
+  async observeWithCursor(
+    userId: string,
+    generationId: string,
+    observer: GenerationObserver,
+    lastEventId?: number,
+  ): Promise<GenerationObservation> {
+    this.assertOwner(userId);
+    return this.persistentManager.observeWithCursor(generationId, observer, lastEventId);
   }
 }

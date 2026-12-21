@@ -94,6 +94,10 @@ export class MultiUserConversationService implements ConversationRouteService {
     });
   }
 
+  async listUserIds(): Promise<string[]> {
+    return (await this.users.listPublicUsers()).map((user) => user.id);
+  }
+
   async listConversations(userId: string): Promise<ConversationSummary[]> {
     return (await this.entry(userId)).index.list();
   }
