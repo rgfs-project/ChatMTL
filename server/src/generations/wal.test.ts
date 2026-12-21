@@ -79,4 +79,36 @@ describe('Phase 6 canonical WAL serialization (INV-21)', () => {
     expect(decoded.completeBytes).toBe(Buffer.byteLength(first));
     expect(decoded.incompleteTail).toBe(second.slice(0, -2));
   });
+
+  it('INV-21: retains a split multibyte final character as physical tail bytes', () => {
+    const first = serializeWalRecord(
+      makeWalRecord({
+        generationId,
+        eventId: 1,
+        kind: 'content',
+        offset: 0,
+        payload: 'a',
+        epoch: 0,
+      }),
+    );
+    const second = Buffer.from(
+      serializeWalRecord(
+        makeWalRecord({
+          generationId,
+          eventId: 2,
+          kind: 'content',
+          offset: 1,
+          payload: '€',
+          epoch: 1,
+        }),
+      ),
+    );
+    const euro = second.indexOf(Buffer.from('€'));
+    const cut = euro + 1;
+    const decoded = decodeWalBytes(Buffer.concat([Buffer.from(first), second.subarray(0, cut)]));
+    expect(decoded.records).toHaveLength(1);
+    expect(decoded.records[0]?.epoch).toBe(0);
+    expect(decoded.completeBytes).toBe(Buffer.byteLength(first));
+    expect(decoded.incompleteTailBytes).toEqual(second.subarray(0, cut));
+  });
 });

@@ -54,6 +54,8 @@ export interface RecoveryPlan {
   reason: string;
   sweep: boolean;
   append: boolean;
+  /** False for an existing terminal class-2 record whose evidence is retained. */
+  createOutcome?: boolean;
   outcome: OutcomeIntent | RecoveryIntent;
   tools: CheckpointToolRecord[];
   content: string;
@@ -130,26 +132,33 @@ function validateNoWriteCheckpoint(
   checkpoint: GenerationCheckpoint,
   cause: NoWriteCause,
   intent: OutcomeIntent | null,
+  requireMappedIntentState = false,
 ): void {
   const mapping = mappedNoWrite(cause);
-  if (checkpoint.noWriteCause !== cause) fail('No-write cause metadata mismatch');
+  const terminal = terminalState(checkpoint.state);
+  if (intent !== null) {
+    if (intentCause(intent) !== cause) fail('No-write intent cause mismatch');
+    if (requireMappedIntentState && intent.winningState !== mapping.state) {
+      fail('No-write winning state mismatch');
+    }
+  }
+  if (checkpoint.noWriteCause !== undefined && checkpoint.noWriteCause !== cause) {
+    fail('No-write cause metadata mismatch');
+  }
+  // Entry/disposition-update records are allowed to retain their live
+  // projection and null conflict until the terminal conflict checkpoint.
+  if (!terminal) return;
+  if (checkpoint.noWriteCause !== cause) fail('Terminal no-write cause is missing');
   if (checkpoint.canonicalPersisted || checkpoint.contentOrigin !== 'unpersisted') {
     fail('No-write checkpoint has canonical/live disposition');
   }
   if (checkpoint.persistenceConflict === null) fail('No-write checkpoint lacks conflict');
   if (
     checkpoint.persistenceConflict.kind !== cause ||
-    checkpoint.persistenceConflict.safeCode !== mapping.error.code
+    checkpoint.persistenceConflict.safeCode !== mapping.error.code ||
+    checkpoint.state !== mapping.state
   ) {
     fail('No-write conflict mapping mismatch');
-  }
-  if (intent !== null) {
-    if (intent.winningState !== mapping.state) fail('No-write winning state mismatch');
-    const intentCauseValue = intentCause(intent);
-    if (intentCauseValue !== cause) fail('No-write intent cause mismatch');
-  }
-  if (terminalState(checkpoint.state) && checkpoint.state !== mapping.state) {
-    fail('No-write terminal state mismatch');
   }
 }
 
@@ -169,6 +178,71 @@ function frozenTools(
   }));
 }
 
+function canonicalStatus(state: TerminalGenerationState): AssistantBlock['status'] {
+  return state === 'completed' ? 'complete' : state;
+}
+
+/** Validate all immutable group evidence while allowing parent/reasoning body edits. */
+function completeGroupTools(
+  checkpoint: GenerationCheckpoint,
+  parent: ParentEvidence,
+  intent: OutcomeIntent | RecoveryIntent,
+): CheckpointToolRecord[] {
+  const assistant = parent.group.assistant;
+  if (parent.status !== 'valid' || assistant === undefined)
+    fail('Incomplete canonical group evidence');
+  if (assistant.id !== checkpoint.assistantMessageId) fail('Canonical assistant id mismatch');
+  if (assistant.status !== canonicalStatus(intent.winningState)) {
+    fail('Canonical parent outcome mismatch');
+  }
+  if (assistant.provider !== undefined && assistant.provider !== checkpoint.providerId) {
+    fail('Canonical provider identity mismatch');
+  }
+  if (assistant.model !== undefined && assistant.model !== checkpoint.model) {
+    fail('Canonical model identity mismatch');
+  }
+  const reasoning = parent.group.reasoning;
+  const expectsReasoning =
+    checkpoint.walReasoningSnapshot.length > 0 || (checkpoint.reasoning?.length ?? 0) > 0;
+  if (expectsReasoning !== (reasoning !== undefined))
+    fail('Canonical reasoning membership mismatch');
+  if (reasoning !== undefined && reasoning.id !== assistant.id)
+    fail('Canonical reasoning id mismatch');
+  const admitted = isRecoveryIntent(intent) ? intent.tools : checkpoint.tools;
+  const canonicalTools = parent.group.tools ?? [];
+  if (canonicalTools.length !== admitted.length) fail('Canonical tool group membership mismatch');
+  return canonicalTools.map((tool, index) => {
+    const frozen = admitted[index];
+    if (frozen === undefined) fail('Canonical tool group membership mismatch');
+    const expectedStatus =
+      frozen.status === 'active'
+        ? isRecoveryIntent(intent)
+          ? 'interrupted'
+          : canonicalStatus(intent.winningState)
+        : frozen.status;
+    if (
+      tool.id !== frozen.id ||
+      tool.assistantId !== checkpoint.assistantMessageId ||
+      tool.callId !== frozen.callId ||
+      tool.name !== frozen.name ||
+      tool.arguments !== frozen.arguments ||
+      tool.status !== expectedStatus ||
+      tool.body !== frozen.body
+    ) {
+      fail('Canonical tool outcome/result mismatch');
+    }
+    return {
+      id: tool.id,
+      assistantId: tool.assistantId,
+      callId: tool.callId,
+      name: tool.name,
+      arguments: tool.arguments,
+      status: tool.status,
+      body: tool.body,
+    };
+  });
+}
+
 /**
  * Pure first-match classifier. It throws on class-0/evidence conflicts and
  * returns no plans for the batch if any record is invalid (pass 1 semantics).
@@ -185,6 +259,7 @@ export function classifyRecovery(
   if (!Number.isSafeInteger(options.retentionMs) || options.retentionMs < 0) {
     fail('Invalid retention');
   }
+  if (parent.status === 'io') fail('Parent evidence is unreadable');
   const intent = intentOf(checkpoint);
   const completeGroup = parent.group.status === 'complete';
   const conflictGroup = parent.group.status === 'partial' || parent.group.status === 'mismatch';
@@ -194,22 +269,40 @@ export function classifyRecovery(
   const expired =
     initialTerminal &&
     checkpoint.terminalAt !== undefined &&
-    options.startupNow >= checkpoint.terminalAt + options.retentionMs;
+    BigInt(options.startupNow) >= BigInt(checkpoint.terminalAt) + BigInt(options.retentionMs);
   const sweep = checkpoint.evictedAt !== undefined || deletedParent || expired;
+  const walWater = wal.records.reduce((maximum, record) => Math.max(maximum, record.eventId), 0);
   const water = highWater(checkpoint, wal);
+  if (
+    checkpoint.terminalEventId !== undefined &&
+    (checkpoint.terminalEventId <= walWater ||
+      checkpoint.eventIdHighWater < checkpoint.terminalEventId)
+  ) {
+    fail('Terminal id/high-water evidence is inconsistent');
+  }
+  if (!terminalState(checkpoint.state) && checkpoint.terminalEventId !== undefined) {
+    fail('Nonterminal checkpoint contains a terminal id');
+  }
 
   // Class 0: contradictions are detected before any class-1 sweep.
-  if (checkpoint.canonicalPersisted && !completeGroup && !sweep) {
+  if (checkpoint.canonicalPersisted && !completeGroup) {
     fail('canonicalPersisted:true without a complete canonical group');
   }
   if (initialTerminal && checkpoint.contentOrigin === 'live') fail('Live terminal evidence');
   if (isNoWrite(intent) && completeGroup) fail('No-write intent with a complete group');
+  if (completeGroup && checkpoint.contentOrigin === 'unpersisted') {
+    fail('Complete group has unpersisted disposition evidence');
+  }
+  if (
+    !isNoWrite(intent) &&
+    checkpoint.persistenceConflict !== null &&
+    !(initialTerminal && (malformedParent || conflictGroup))
+  ) {
+    fail('Conflict metadata lacks a matching no-write intent');
+  }
   if (completeGroup && intent === null) fail('Complete group lacks durable outcome evidence');
   if (checkpoint.outcome !== undefined && checkpoint.recoveryIntent !== undefined) {
     fail('Multiple durable intents');
-  }
-  if (checkpoint.terminalEventId !== undefined && checkpoint.terminalEventId > water) {
-    fail('Terminal id exceeds reconstructed high-water');
   }
 
   // Class 1: deleted/evicted/expired records are disposable, but only after
@@ -256,9 +349,11 @@ export function classifyRecovery(
       fail('Canonical intent with malformed/conflict parent');
     if (isNoWrite(intent)) {
       if (intentCause(intent) !== cause) fail('Wrong no-write cause for malformed/conflict parent');
-      validateNoWriteCheckpoint(checkpoint, cause, intent);
+      validateNoWriteCheckpoint(checkpoint, cause, intent, true);
     } else if (initialTerminal) {
-      fail('Terminal malformed/conflict record lacks matching no-write intent');
+      // Existing terminal class-2 evidence is retainable only when every
+      // mapped field already matches; no new outcome may be invented.
+      validateNoWriteCheckpoint(checkpoint, cause, null, true);
     }
     const mapping = mappedNoWrite(cause);
     const outcome: OutcomeIntent = intent ?? {
@@ -272,6 +367,7 @@ export function classifyRecovery(
       reason: cause,
       sweep: false,
       append: false,
+      createOutcome: intent === null && !initialTerminal,
       outcome,
       tools: frozenTools(checkpoint, null),
       content: '',
@@ -314,14 +410,16 @@ export function classifyRecovery(
   if (completeGroup) {
     if (intent === null) fail('Complete group has no outcome/recoveryIntent');
     const winningState = intent.winningState;
+    const tools = completeGroupTools(checkpoint, parent, intent);
     return {
       generationId: checkpoint.generationId,
       class: 4,
       reason: 'complete-group',
       sweep: false,
       append: false,
+      createOutcome: false,
       outcome: intent,
-      tools: frozenTools(checkpoint, isRecoveryIntent(intent) ? intent : null),
+      tools,
       content: parent.group.assistant?.body ?? '',
       reasoning: parent.group.reasoning?.body ?? '',
       terminalState: winningState,

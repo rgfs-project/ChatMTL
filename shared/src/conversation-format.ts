@@ -374,39 +374,57 @@ export class CanonicalBodyNormalizer {
   push(delta: string): this {
     if (this.ended) throw new ConversationFormatError('Cannot push after terminal normalization');
     if (typeof delta !== 'string') throw new ConversationFormatError('Body delta must be a string');
-    let input = delta;
-    if (input.length === 0) return this;
-    if (this.heldHighSurrogate !== null) {
-      const high = this.heldHighSurrogate;
-      this.heldHighSurrogate = null;
-      const first = input.charCodeAt(0);
-      if (!(first >= 0xdc00 && first <= 0xdfff)) {
-        throw new ConversationFormatError('Body contains an unpaired surrogate');
-      }
-      input = high + input;
-    }
-
-    for (let index = 0; index < input.length; index += 1) {
-      const code = input.charCodeAt(index);
-      if (code >= 0xd800 && code <= 0xdbff) {
-        const next = input.charCodeAt(index + 1);
-        if (next >= 0xdc00 && next <= 0xdfff) {
-          const pair = (input[index] ?? '') + (input[index + 1] ?? '');
-          index += 1;
-          this.processCharacter(pair);
-        } else if (index === input.length - 1) {
-          this.heldHighSurrogate = input[index] ?? null;
-        } else {
+    const previous = {
+      output: this.output,
+      seenContent: this.seenContent,
+      pendingBreaks: this.pendingBreaks,
+      heldCr: this.heldCr,
+      heldHighSurrogate: this.heldHighSurrogate,
+    };
+    try {
+      let input = delta;
+      if (input.length === 0) return this;
+      if (this.heldHighSurrogate !== null) {
+        const high = this.heldHighSurrogate;
+        this.heldHighSurrogate = null;
+        const first = input.charCodeAt(0);
+        if (!(first >= 0xdc00 && first <= 0xdfff)) {
           throw new ConversationFormatError('Body contains an unpaired surrogate');
         }
-        continue;
+        input = high + input;
       }
-      if (code >= 0xdc00 && code <= 0xdfff) {
-        throw new ConversationFormatError('Body contains an unpaired surrogate');
+
+      for (let index = 0; index < input.length; index += 1) {
+        const code = input.charCodeAt(index);
+        if (code >= 0xd800 && code <= 0xdbff) {
+          const next = input.charCodeAt(index + 1);
+          if (next >= 0xdc00 && next <= 0xdfff) {
+            const pair = (input[index] ?? '') + (input[index + 1] ?? '');
+            index += 1;
+            this.processCharacter(pair);
+          } else if (index === input.length - 1) {
+            this.heldHighSurrogate = input[index] ?? null;
+          } else {
+            throw new ConversationFormatError('Body contains an unpaired surrogate');
+          }
+          continue;
+        }
+        if (code >= 0xdc00 && code <= 0xdfff) {
+          throw new ConversationFormatError('Body contains an unpaired surrogate');
+        }
+        this.processCharacter(input[index] ?? '');
       }
-      this.processCharacter(input[index] ?? '');
+      return this;
+    } catch (error) {
+      // A delta is atomic with respect to the emitted canonical prefix. In
+      // particular, valid text before a late unpaired surrogate is rolled back.
+      this.output = previous.output;
+      this.seenContent = previous.seenContent;
+      this.pendingBreaks = previous.pendingBreaks;
+      this.heldCr = previous.heldCr;
+      this.heldHighSurrogate = previous.heldHighSurrogate;
+      throw error;
     }
-    return this;
   }
 
   /** Current normalized prefix; pending trailing breaks remain unemitted. */

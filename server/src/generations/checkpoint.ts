@@ -2,6 +2,7 @@ import { isCanonicalUuid, type ConversationBlockStatus } from '@shared/conversat
 import { isUnicodeScalarText, normalizeCanonicalModel } from '@shared/canonical-stream';
 import {
   GenerationState,
+  NO_WRITE_DISPOSITIONS,
   isTerminalGenerationState,
   type GenerationContentOrigin,
   type GenerationError,
@@ -73,6 +74,9 @@ export interface GenerationCheckpoint {
   pendingCommit?: TerminalGenerationState;
   request: unknown;
   serializedRequest: string;
+  /** Mutable DTO projection; immutable WAL evidence remains in wal* fields. */
+  content?: string;
+  reasoning?: string;
   initialOutcome: 'accepted';
   canonicalPersisted: boolean;
   contentOrigin: GenerationContentOrigin;
@@ -237,6 +241,8 @@ const CORE_KEYS = [
 ] as const;
 const OPTIONAL_KEYS = [
   'pendingCommit',
+  'content',
+  'reasoning',
   'noWriteCause',
   'terminalEventId',
   'terminalAt',
@@ -285,6 +291,15 @@ export function validateCheckpoint(value: unknown): asserts value is GenerationC
   ) {
     throw new CheckpointValidationError('Invalid checkpoint provider/model/request');
   }
+  for (const key of ['content', 'reasoning'] as const) {
+    if (
+      value[key] !== undefined &&
+      (!isUnicodeScalarText(value[key]) ||
+        normalizeCanonicalModel(value[key] as string) !== value[key])
+    ) {
+      throw new CheckpointValidationError(`Invalid ${key} projection`);
+    }
+  }
   if (!jsonSafe(value.request))
     throw new CheckpointValidationError('Checkpoint request is not JSON-safe');
   if (value.initialOutcome !== 'accepted')
@@ -311,10 +326,21 @@ export function validateCheckpoint(value: unknown): asserts value is GenerationC
   ) {
     throw new CheckpointValidationError('Checkpoint canonical metadata mismatch');
   }
-  if (value.contentOrigin === 'live' && value.persistenceConflict !== null) {
+  const terminalRecord = isTerminalGenerationState(value.state as GenerationStateValue);
+  if (terminalRecord && value.contentOrigin === 'live') {
+    throw new CheckpointValidationError('Live terminal evidence is invalid');
+  }
+  // A nonterminal disposition update may precede its terminal conflict
+  // checkpoint. Record-class validation below tightens these transitional
+  // states; terminal records always require the complete mapping.
+  if (terminalRecord && value.contentOrigin === 'live' && value.persistenceConflict !== null) {
     throw new CheckpointValidationError('Live checkpoint cannot have a conflict');
   }
-  if (value.contentOrigin === 'unpersisted' && value.persistenceConflict === null) {
+  if (
+    terminalRecord &&
+    value.contentOrigin === 'unpersisted' &&
+    value.persistenceConflict === null
+  ) {
     throw new CheckpointValidationError('Unpersisted checkpoint requires conflict');
   }
   for (const key of ['terminalAt', 'evictedAt'] as const) {
@@ -372,15 +398,135 @@ export function validateCheckpoint(value: unknown): asserts value is GenerationC
     value.outcome?.disposition.kind === 'no-write'
       ? value.outcome.disposition.noWriteCause
       : undefined;
-  if (value.noWriteCause !== undefined && value.noWriteCause !== noWrite) {
+  if (
+    value.noWriteCause !== undefined &&
+    value.noWriteCause !== noWrite &&
+    !(terminalRecord && noWrite === undefined && value.contentOrigin === 'unpersisted')
+  ) {
     throw new CheckpointValidationError('Top-level noWriteCause does not match outcome');
   }
-  if (noWrite !== undefined && value.noWriteCause !== noWrite) {
-    throw new CheckpointValidationError('No-write outcome requires matching noWriteCause');
+  if (terminalRecord && noWrite !== undefined && value.noWriteCause !== noWrite) {
+    throw new CheckpointValidationError('Terminal no-write outcome requires matching noWriteCause');
   }
   if (value.persistenceConflict !== null) {
-    if (value.noWriteCause === undefined || value.persistenceConflict.kind !== value.noWriteCause) {
+    const cause = value.noWriteCause ?? noWrite;
+    if (cause === undefined || value.persistenceConflict.kind !== cause) {
       throw new CheckpointValidationError('Conflict kind does not match noWriteCause');
+    }
+    if (terminalRecord && value.noWriteCause !== cause) {
+      throw new CheckpointValidationError('Terminal conflict lacks top-level noWriteCause');
+    }
+  }
+}
+
+export type CheckpointRecordClass =
+  | 'initial'
+  | 'live-nonterminal'
+  | 'live-commit-pending'
+  | 'live-terminal'
+  | 'recovery'
+  | 'recovered-terminal';
+
+function validateTerminalNoWriteRecord(value: GenerationCheckpoint, cause: NoWriteCause): void {
+  const mapping = NO_WRITE_DISPOSITIONS[cause];
+  if (
+    value.state !== mapping.state ||
+    value.canonicalPersisted ||
+    value.contentOrigin !== 'unpersisted' ||
+    value.noWriteCause !== cause ||
+    value.persistenceConflict === null ||
+    value.persistenceConflict.kind !== cause ||
+    value.persistenceConflict.safeCode !== mapping.code ||
+    (value.content !== undefined && value.content !== '') ||
+    (value.reasoning !== undefined && value.reasoning !== '')
+  ) {
+    throw new CheckpointValidationError('Terminal no-write record mapping/content mismatch');
+  }
+}
+
+/** Validate the additional rules belonging to a specific persistence class. */
+export function validateCheckpointRecordClass(
+  input: unknown,
+  recordClass: CheckpointRecordClass,
+): asserts input is GenerationCheckpoint {
+  validateCheckpoint(input);
+  const value = input;
+  const terminal = isTerminalGenerationState(value.state);
+  if (recordClass === 'initial') {
+    if (
+      value.state !== GenerationState.PENDING ||
+      value.outcome !== undefined ||
+      value.recoveryIntent !== undefined ||
+      value.terminalEventId !== undefined ||
+      value.canonicalPersisted ||
+      value.contentOrigin !== 'live' ||
+      value.persistenceConflict !== null
+    ) {
+      throw new CheckpointValidationError('Invalid initial accepted checkpoint class');
+    }
+    return;
+  }
+  if (recordClass === 'live-nonterminal' || recordClass === 'live-commit-pending') {
+    if (terminal || value.terminalEventId !== undefined) {
+      throw new CheckpointValidationError('Live nonterminal checkpoint has terminal metadata');
+    }
+    if (recordClass === 'live-commit-pending' || value.state === GenerationState.COMMIT_PENDING) {
+      if (value.outcome?.winningState === GenerationState.INTERRUPTED) {
+        throw new CheckpointValidationError('Live commitPending cannot win interrupted');
+      }
+      if (
+        value.state !== GenerationState.COMMIT_PENDING ||
+        value.outcome === undefined ||
+        value.recoveryIntent !== undefined ||
+        value.canonicalPersisted
+      ) {
+        throw new CheckpointValidationError('Invalid live commitPending checkpoint class');
+      }
+    } else if (value.outcome !== undefined || value.recoveryIntent !== undefined) {
+      throw new CheckpointValidationError('Live pending/streaming checkpoint has outcome intent');
+    }
+    return;
+  }
+  if (recordClass === 'live-terminal' || recordClass === 'recovered-terminal') {
+    if (
+      !terminal ||
+      value.terminalEventId === undefined ||
+      value.terminalAt === undefined ||
+      value.eventIdHighWater < value.terminalEventId ||
+      (value.outcome === undefined && value.recoveryIntent === undefined)
+    ) {
+      throw new CheckpointValidationError('Terminal checkpoint lacks required durable metadata');
+    }
+    if (recordClass === 'live-terminal') {
+      if (
+        value.outcome === undefined ||
+        value.recoveryIntent !== undefined ||
+        value.outcome.winningState === GenerationState.INTERRUPTED
+      ) {
+        throw new CheckpointValidationError('Interrupted is recovery-only');
+      }
+    }
+  } else if (recordClass === 'recovery') {
+    if (
+      value.state === GenerationState.COMMIT_PENDING &&
+      value.outcome?.winningState === GenerationState.INTERRUPTED
+    ) {
+      throw new CheckpointValidationError('Live commitPending cannot win interrupted');
+    }
+  }
+  const cause =
+    value.noWriteCause ??
+    (value.outcome?.disposition.kind === 'no-write'
+      ? value.outcome.disposition.noWriteCause
+      : undefined);
+  if (terminal && cause !== undefined) validateTerminalNoWriteRecord(value, cause);
+  if (terminal && cause === undefined) {
+    if (
+      !value.canonicalPersisted ||
+      value.contentOrigin !== 'canonical' ||
+      value.persistenceConflict !== null
+    ) {
+      throw new CheckpointValidationError('Canonical terminal disposition mismatch');
     }
   }
 }

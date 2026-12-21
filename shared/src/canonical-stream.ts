@@ -53,30 +53,46 @@ export class CanonicalStreamNormalizer {
   push(delta: string): string {
     this.assertActive();
     if (typeof delta !== 'string') throw new TypeError('Canonical delta must be a string');
+    const previous = {
+      output: this.output,
+      pendingBreaks: this.pendingBreaks,
+      seenContent: this.seenContent,
+      pendingCr: this.pendingCr,
+      pendingHighSurrogate: this.pendingHighSurrogate,
+    };
     const before = this.output.length;
-    let input = this.pendingHighSurrogate + delta;
-    this.pendingHighSurrogate = '';
-    for (let index = 0; index < input.length; index += 1) {
-      const code = input.charCodeAt(index);
-      if (code >= 0xd800 && code <= 0xdbff) {
-        if (index + 1 >= input.length) {
-          this.pendingHighSurrogate = input[index]!;
-          break;
+    try {
+      const input = this.pendingHighSurrogate + delta;
+      this.pendingHighSurrogate = '';
+      for (let index = 0; index < input.length; index += 1) {
+        const code = input.charCodeAt(index);
+        if (code >= 0xd800 && code <= 0xdbff) {
+          if (index + 1 >= input.length) {
+            this.pendingHighSurrogate = input[index]!;
+            break;
+          }
+          const low = input.charCodeAt(index + 1);
+          if (low < 0xdc00 || low > 0xdfff) {
+            throw new TypeError('Unpaired high surrogate in canonical body');
+          }
+          this.processCharacter(input[index]! + input[index + 1]!);
+          index += 1;
+          continue;
         }
-        const low = input.charCodeAt(index + 1);
-        if (low < 0xdc00 || low > 0xdfff) {
-          throw new TypeError('Unpaired high surrogate in canonical body');
+        if (code >= 0xdc00 && code <= 0xdfff) {
+          throw new TypeError('Unpaired low surrogate in canonical body');
         }
-        this.processCharacter(input[index]! + input[index + 1]!);
-        index += 1;
-        continue;
+        this.processCharacter(input[index]!);
       }
-      if (code >= 0xdc00 && code <= 0xdfff) {
-        throw new TypeError('Unpaired low surrogate in canonical body');
-      }
-      this.processCharacter(input[index]!);
+      return this.output.slice(before);
+    } catch (error) {
+      this.output = previous.output;
+      this.pendingBreaks = previous.pendingBreaks;
+      this.seenContent = previous.seenContent;
+      this.pendingCr = previous.pendingCr;
+      this.pendingHighSurrogate = previous.pendingHighSurrogate;
+      throw error;
     }
-    return this.output.slice(before);
   }
 
   /** Current valid prefix; trailing line breaks remain deliberately unemitted. */

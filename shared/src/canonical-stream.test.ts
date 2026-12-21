@@ -5,6 +5,7 @@ import {
   isUnicodeScalarText,
   normalizeCanonicalModel,
 } from './canonical-stream';
+import { CanonicalBodyNormalizer } from './conversation-format';
 
 describe('Phase 6 canonical streaming normalization (INV-21)', () => {
   it('INV-21: flushes trailing breaks as internal content when later content arrives', () => {
@@ -41,5 +42,19 @@ describe('Phase 6 canonical streaming normalization (INV-21)', () => {
     expect(() => normalizeCanonicalModel('\udc00')).toThrow(/surrogate/i);
     expect(isUnicodeScalarText('ok😀')).toBe(true);
     expect(isUnicodeScalarText('\ud800x')).toBe(false);
+  });
+
+  it('INV-21: rolls back the entire delta when a late surrogate is invalid', () => {
+    const streamed = new CanonicalStreamNormalizer();
+    streamed.push('prefix');
+    expect(() => streamed.push('not-emitted\ud800x')).toThrow(/surrogate/i);
+    expect(streamed.current()).toBe('prefix');
+    expect(streamed.push('!')).toBe('!');
+    const shared = new CanonicalBodyNormalizer();
+    shared.push('prefix');
+    expect(() => shared.push('not-emitted\ud800x')).toThrow(/surrogate/i);
+    expect(shared.current()).toBe('prefix');
+    shared.push('!');
+    expect(shared.current()).toBe('prefix!');
   });
 });

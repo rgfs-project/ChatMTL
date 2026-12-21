@@ -130,21 +130,28 @@ export interface WalDecodeResult {
   records: WalRecord[];
   completeBytes: number;
   incompleteTail: string;
+  /** Exact physical bytes are retained even when UTF-8 itself is split. */
+  incompleteTailBytes?: Uint8Array;
 }
 
-/** Decode complete lines and retain only an incomplete final line as a tail. */
+/** Decode complete LF-terminated byte lines strictly; never fatal-decode the tail. */
 export function decodeWalBytes(bytes: Uint8Array): WalDecodeResult {
-  const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   const records: WalRecord[] = [];
-  let offset = 0;
+  let lineStart = 0;
   let completeBytes = 0;
-  while (offset < text.length) {
-    const newline = text.indexOf('\n', offset);
-    if (newline < 0) break;
-    const line = text.slice(offset, newline + 1);
+  for (let index = 0; index < bytes.length; index += 1) {
+    if (bytes[index] !== 0x0a) continue;
+    const lineBytes = bytes.subarray(lineStart, index + 1);
+    const line = new TextDecoder('utf-8', { fatal: true }).decode(lineBytes);
     records.push(parseWalRecordLine(line));
-    completeBytes += Buffer.byteLength(line, 'utf8');
-    offset = newline + 1;
+    completeBytes = index + 1;
+    lineStart = index + 1;
   }
-  return { records, completeBytes, incompleteTail: text.slice(offset) };
+  const tailBytes = bytes.subarray(lineStart);
+  return {
+    records,
+    completeBytes,
+    incompleteTail: new TextDecoder('utf-8', { fatal: false }).decode(tailBytes),
+    incompleteTailBytes: tailBytes,
+  };
 }

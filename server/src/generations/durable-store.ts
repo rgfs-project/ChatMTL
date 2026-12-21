@@ -1,4 +1,4 @@
-import { open, readFile, readdir, mkdir, stat } from 'node:fs/promises';
+import { open, readFile, readdir, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 
 import type { Logger } from '../logger';
@@ -9,6 +9,7 @@ import {
   parseCheckpoint,
   serializeCheckpoint,
   validateCheckpoint,
+  validateCheckpointRecordClass,
   CheckpointValidationError,
   type GenerationCheckpoint,
 } from './checkpoint';
@@ -51,6 +52,9 @@ export interface DurableFaultHooks {
   beforeWalFsync?: (generationId: string) => void | Promise<void>;
   afterWalFsync?: (generationId: string) => void | Promise<void>;
   beforeCleanup?: (generationId: string, target: 'wal' | 'checkpoint') => void | Promise<void>;
+  /** Fault injection for the read used to classify an uncertain write. */
+  verifyRead?: (operation: 'checkpoint' | 'initial-checkpoint' | 'wal') => void | Promise<void>;
+  beforeTempCleanup?: (target: string) => void | Promise<void>;
 }
 
 export interface DurableStoreOptions {
@@ -93,7 +97,6 @@ export class DurableGenerationStore {
   readonly walMaxBytes: number;
   private readonly logger: Logger | undefined;
   private readonly now: () => number;
-  private readonly startedAt: number;
   private readonly faultHooks: DurableFaultHooks;
   private readonly locks = new KeyedLock();
 
@@ -101,7 +104,6 @@ export class DurableGenerationStore {
     this.paths = options.paths;
     this.logger = options.logger;
     this.now = options.now ?? Date.now;
-    this.startedAt = options.startedAt ?? this.now();
     this.walMaxBytes = options.walMaxBytes ?? DEFAULT_GENERATION_WAL_MAX_BYTES;
     this.faultHooks = options.faultHooks ?? {};
     if (!Number.isSafeInteger(this.walMaxBytes) || this.walMaxBytes < 0) {
@@ -173,11 +175,13 @@ export class DurableGenerationStore {
       return record;
     });
     let previousEvent = 0;
-    let previousEpoch = 0;
+    let previousEpoch: number | null = null;
     const offsets: Record<WalKind, number> = { content: 0, reasoning: 0 };
     for (const record of records) {
       if (record.eventId <= previousEvent) throw new WalValidationError('WAL event ids regress');
-      if (record.epoch <= previousEpoch) throw new WalValidationError('WAL epochs regress');
+      if (previousEpoch !== null && record.epoch <= previousEpoch) {
+        throw new WalValidationError('WAL epochs regress');
+      }
       if (record.offset !== offsets[record.kind]) {
         throw new WalValidationError('WAL stream offset gap or overlap');
       }
@@ -275,7 +279,16 @@ export class DurableGenerationStore {
       await this.faultHooks.afterCheckpointRename?.(generationId);
       return next;
     } catch (error) {
-      const after = await readFile(target).catch(() => null);
+      let after: Buffer | null;
+      try {
+        await this.faultHooks.verifyRead?.('checkpoint');
+        after = await readFile(target);
+      } catch (verificationError) {
+        if (!missing(verificationError)) {
+          throw new DurableIOError('checkpoint verification', true, verificationError);
+        }
+        after = null;
+      }
       const unchanged = before === null ? after === null : after !== null && before.equals(after);
       throw new DurableIOError('checkpoint write', !unchanged, error);
     }
@@ -286,9 +299,9 @@ export class DurableGenerationStore {
       const existing = await this.tryReadCheckpoint(checkpoint.generationId);
       if (existing !== null)
         throw new DurableIOError('initial checkpoint', false, new Error('already exists'));
-      const epoch = Math.max(1, checkpoint.epoch);
+      const epoch = checkpoint.epoch;
       const next = { ...checkpoint, epoch };
-      validateCheckpoint(next);
+      validateCheckpointRecordClass(next, 'initial');
       const target = this.checkpointPath(checkpoint.generationId);
       try {
         await atomicWriteFile(this.paths, target, serializeCheckpoint(next), {
@@ -297,7 +310,13 @@ export class DurableGenerationStore {
         await this.faultHooks.afterCheckpointRename?.(checkpoint.generationId);
         return next;
       } catch (error) {
-        const after = await this.tryReadCheckpoint(checkpoint.generationId).catch(() => null);
+        let after: GenerationCheckpoint | null;
+        try {
+          await this.faultHooks.verifyRead?.('initial-checkpoint');
+          after = await this.tryReadCheckpoint(checkpoint.generationId);
+        } catch (verificationError) {
+          throw new DurableIOError('initial checkpoint verification', true, verificationError);
+        }
         throw new DurableIOError('initial checkpoint', after !== null, error);
       }
     });
@@ -367,16 +386,25 @@ export class DurableGenerationStore {
       return { record, serialized, completeBytes: wal.completeBytes + serializedBytes };
     } catch (error) {
       await handle?.close().catch(() => undefined);
-      const after = await readFile(target).catch(() => before);
+      let after: Buffer;
+      try {
+        await this.faultHooks.verifyRead?.('wal');
+        after = await readFile(target);
+      } catch (verificationError) {
+        if (!missing(verificationError)) {
+          throw new DurableIOError('WAL append verification', true, verificationError);
+        }
+        after = Buffer.alloc(0);
+      }
       const newBytes = after.subarray(before.length);
       let completeNewRecord = false;
-      try {
-        completeNewRecord =
-          newBytes.length > 0 &&
-          decodeWalBytes(newBytes).records.length > 0 &&
-          decodeWalBytes(newBytes).incompleteTail.length === 0;
-      } catch {
-        completeNewRecord = false;
+      if (newBytes.length > 0) {
+        try {
+          const decoded = decodeWalBytes(newBytes);
+          completeNewRecord = decoded.records.length > 0 && decoded.incompleteTail.length === 0;
+        } catch (verificationError) {
+          throw new DurableIOError('WAL append verification', true, verificationError);
+        }
       }
       throw new DurableIOError(
         'WAL append',
@@ -419,8 +447,10 @@ export class DurableGenerationStore {
     for (const entry of entries) {
       if (!entry.isFile() || !/^\..+\.[A-Za-z0-9_-]+\.tmp$/.test(entry.name)) continue;
       const target = this.paths.assertInside(path.join(directory, entry.name));
-      const metadata = await stat(target);
-      if (metadata.mtimeMs < this.startedAt) await removeFile(this.paths, target, false);
+      // Startup runs before any writer exists: every recognized temp is
+      // non-evidence, regardless of its timestamp. Unknown names survive.
+      await this.faultHooks.beforeTempCleanup?.(target);
+      await removeFile(this.paths, target, false);
     }
   }
 
