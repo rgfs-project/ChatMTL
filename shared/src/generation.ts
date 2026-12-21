@@ -11,10 +11,13 @@ import { ErrorCode } from './errors';
 export const GenerationState = {
   PENDING: 'pending',
   STREAMING: 'streaming',
+  COMMIT_PENDING: 'commitPending',
   COMPLETED: 'completed',
   CANCELLED: 'cancelled',
   FAILED: 'failed',
   TIMED_OUT: 'timed_out',
+  /** Assigned only by the explicit crash-recovery mapping. */
+  INTERRUPTED: 'interrupted',
 } as const;
 
 export type GenerationState = (typeof GenerationState)[keyof typeof GenerationState];
@@ -22,7 +25,24 @@ export type TerminalGenerationState =
   | typeof GenerationState.COMPLETED
   | typeof GenerationState.CANCELLED
   | typeof GenerationState.FAILED
-  | typeof GenerationState.TIMED_OUT;
+  | typeof GenerationState.TIMED_OUT
+  | typeof GenerationState.INTERRUPTED;
+export type LiveGenerationState =
+  | typeof GenerationState.PENDING
+  | typeof GenerationState.STREAMING
+  | typeof GenerationState.COMMIT_PENDING;
+export type GenerationContentOrigin = 'live' | 'canonical' | 'unpersisted';
+export type NoWriteCause =
+  | 'parent_deleted'
+  | 'malformed_parent'
+  | 'group_conflict'
+  | 'canonical_write_failed'
+  | 'recovery_required';
+
+export interface PersistenceConflict {
+  kind: NoWriteCause;
+  safeCode: string;
+}
 
 export type GenerationRole = 'system' | 'user' | 'assistant';
 
@@ -107,23 +127,42 @@ export interface GenerationSnapshot {
   state: GenerationState;
   content: string;
   reasoning: string;
-  /** Null while pending/streaming; otherwise the one terminal state. */
+  /** Null while pending/streaming/commitPending; otherwise the one terminal state. */
   terminalStatus: TerminalGenerationState | null;
-  /** Additive Phase 5 fields; legacy Phase 2/3 snapshots omit them. */
+  /** Additive Phase 5/6 fields; legacy Phase 2/3 snapshots omit them. */
   providerId?: string;
   error?: GenerationError | null;
+  coveredEventId?: number;
+  canonicalPersisted?: boolean;
+  contentOrigin?: GenerationContentOrigin;
+  persistenceConflict?: PersistenceConflict | null;
+}
+
+/** Status/metadata-only terminal marker. Content is owned by snapshot/resync/deltas. */
+export interface GenerationTerminalEvent {
+  generationId: string;
+  assistantMessageId: string;
+  model: string;
+  state: TerminalGenerationState;
+  terminalStatus: TerminalGenerationState;
+  coveredEventId: number;
+  canonicalPersisted: boolean;
+  contentOrigin: Exclude<GenerationContentOrigin, 'live'>;
+  persistenceConflict: PersistenceConflict | null;
+  error: GenerationError | null;
 }
 
 export interface GenerationDelta {
   delta: string;
 }
 
-export type GenerationEventName = 'snapshot' | 'content' | 'reasoning' | 'terminal';
+export type GenerationEventName = 'snapshot' | 'resync' | 'content' | 'reasoning' | 'terminal';
 
 export interface GenerationSseEvent {
+  /** Control envelopes use coveredEventId (including zero); real events are >= 1. */
   id: number;
   event: GenerationEventName;
-  data: GenerationSnapshot | GenerationDelta;
+  data: GenerationSnapshot | GenerationTerminalEvent | GenerationDelta;
 }
 
 export function isTerminalGenerationState(
@@ -133,7 +172,8 @@ export function isTerminalGenerationState(
     state === GenerationState.COMPLETED ||
     state === GenerationState.CANCELLED ||
     state === GenerationState.FAILED ||
-    state === GenerationState.TIMED_OUT
+    state === GenerationState.TIMED_OUT ||
+    state === GenerationState.INTERRUPTED
   );
 }
 
@@ -209,6 +249,10 @@ export function createGenerationSnapshot(value: {
   reasoning: string;
   providerId?: string;
   error?: GenerationError | null;
+  coveredEventId?: number;
+  canonicalPersisted?: boolean;
+  contentOrigin?: GenerationContentOrigin;
+  persistenceConflict?: PersistenceConflict | null;
 }): GenerationSnapshot {
   return {
     generationId: value.generationId,
@@ -220,6 +264,40 @@ export function createGenerationSnapshot(value: {
     terminalStatus: isTerminalGenerationState(value.state) ? value.state : null,
     ...(value.providerId !== undefined ? { providerId: value.providerId } : {}),
     ...(value.error !== undefined ? { error: value.error } : {}),
+    ...(value.coveredEventId !== undefined ? { coveredEventId: value.coveredEventId } : {}),
+    ...(value.canonicalPersisted !== undefined
+      ? { canonicalPersisted: value.canonicalPersisted }
+      : {}),
+    ...(value.contentOrigin !== undefined ? { contentOrigin: value.contentOrigin } : {}),
+    ...(value.persistenceConflict !== undefined
+      ? { persistenceConflict: value.persistenceConflict }
+      : {}),
+  };
+}
+
+/** Build the separate Phase 6 terminal DTO field-by-field. */
+export function createGenerationTerminalEvent(value: {
+  generationId: string;
+  assistantMessageId: string;
+  model: string;
+  state: TerminalGenerationState;
+  coveredEventId: number;
+  canonicalPersisted: boolean;
+  contentOrigin: Exclude<GenerationContentOrigin, 'live'>;
+  persistenceConflict: PersistenceConflict | null;
+  error: GenerationError | null;
+}): GenerationTerminalEvent {
+  return {
+    generationId: value.generationId,
+    assistantMessageId: value.assistantMessageId,
+    model: value.model,
+    state: value.state,
+    terminalStatus: value.state,
+    coveredEventId: value.coveredEventId,
+    canonicalPersisted: value.canonicalPersisted,
+    contentOrigin: value.contentOrigin,
+    persistenceConflict: value.persistenceConflict,
+    error: value.error,
   };
 }
 
@@ -241,7 +319,7 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0;
 }
 
-function isGenerationState(value: unknown): value is GenerationState {
+export function isGenerationState(value: unknown): value is GenerationState {
   return typeof value === 'string' && (Object.values(GenerationState) as string[]).includes(value);
 }
 
@@ -416,3 +494,156 @@ export function isGenerationSnapshot(value: unknown): value is GenerationSnapsho
 export function isGenerationDelta(value: unknown): value is GenerationDelta {
   return isRecord(value) && hasExactKeys(value, ['delta']) && typeof value.delta === 'string';
 }
+
+function isSafeError(value: unknown): value is GenerationError {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, ['code']) &&
+    isNonEmptyString(value.code) &&
+    !/[\u0000-\u001f\u007f]/.test(value.code)
+  );
+}
+
+export function isPersistenceConflict(value: unknown): value is PersistenceConflict {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, ['kind', 'safeCode']) &&
+    typeof value.kind === 'string' &&
+    [
+      'parent_deleted',
+      'malformed_parent',
+      'group_conflict',
+      'canonical_write_failed',
+      'recovery_required',
+    ].includes(value.kind) &&
+    isNonEmptyString(value.safeCode) &&
+    !/[\u0000-\u001f\u007f]/.test(value.safeCode)
+  );
+}
+
+export const NO_WRITE_DISPOSITIONS = {
+  parent_deleted: { state: 'cancelled', code: 'CONFLICT' },
+  malformed_parent: { state: 'failed', code: 'CONVERSATION_MALFORMED' },
+  group_conflict: { state: 'failed', code: 'CONFLICT' },
+  canonical_write_failed: { state: 'failed', code: 'INTERNAL' },
+  recovery_required: { state: 'failed', code: 'CONFLICT' },
+} as const;
+
+function validCoveredEventId(value: unknown, terminal = false): value is number {
+  return (
+    typeof value === 'number' && Number.isSafeInteger(value) && (terminal ? value >= 1 : value >= 0)
+  );
+}
+
+function validVariant(value: Record<string, unknown>, terminal: boolean): boolean {
+  if (!validCoveredEventId(value.coveredEventId, terminal)) return false;
+  if (typeof value.canonicalPersisted !== 'boolean') return false;
+  if (value.contentOrigin === 'live') {
+    return (
+      !terminal &&
+      value.canonicalPersisted === false &&
+      value.persistenceConflict === null &&
+      value.error === null &&
+      !isTerminalGenerationState(value.state as GenerationState)
+    );
+  }
+  if (value.contentOrigin === 'canonical') {
+    return (
+      value.canonicalPersisted === true &&
+      value.persistenceConflict === null &&
+      (value.error === null || isSafeError(value.error))
+    );
+  }
+  if (value.contentOrigin === 'unpersisted') {
+    if (
+      value.canonicalPersisted !== false ||
+      !isPersistenceConflict(value.persistenceConflict) ||
+      !isSafeError(value.error) ||
+      value.content !== '' ||
+      value.reasoning !== '' ||
+      !isTerminalGenerationState(value.state as GenerationState)
+    ) {
+      return false;
+    }
+    const expected = NO_WRITE_DISPOSITIONS[value.persistenceConflict.kind];
+    return (
+      expected !== undefined &&
+      value.state === expected.state &&
+      value.error.code === expected.code &&
+      value.persistenceConflict.safeCode === expected.code
+    );
+  }
+  return false;
+}
+
+/**
+ * Strict Phase 6 snapshot/resync validator. The older isGenerationSnapshot
+ * guard remains for Phase 2–5 compatibility adapters; production routes use
+ * this guard and the explicit Phase 6 builders.
+ */
+export function isPhase6GenerationSnapshot(value: unknown): value is GenerationSnapshot {
+  if (!isRecord(value)) return false;
+  const required = [
+    'generationId',
+    'assistantMessageId',
+    'model',
+    'state',
+    'content',
+    'reasoning',
+    'terminalStatus',
+    'coveredEventId',
+    'canonicalPersisted',
+    'contentOrigin',
+    'persistenceConflict',
+    'error',
+  ];
+  const keys = Object.keys(value);
+  if (
+    !required.every((key) => Object.prototype.hasOwnProperty.call(value, key)) ||
+    keys.some((key) => !required.includes(key) && key !== 'providerId') ||
+    !isNonEmptyString(value.generationId) ||
+    !isNonEmptyString(value.assistantMessageId) ||
+    !isNonEmptyString(value.model) ||
+    !isGenerationState(value.state) ||
+    typeof value.content !== 'string' ||
+    typeof value.reasoning !== 'string' ||
+    (value.providerId !== undefined && !isNonEmptyString(value.providerId)) ||
+    !validVariant(value, false)
+  ) {
+    return false;
+  }
+  return isTerminalGenerationState(value.state)
+    ? value.terminalStatus === value.state
+    : value.terminalStatus === null;
+}
+
+export function isGenerationTerminalEvent(value: unknown): value is GenerationTerminalEvent {
+  if (!isRecord(value)) return false;
+  const required = [
+    'generationId',
+    'assistantMessageId',
+    'model',
+    'state',
+    'terminalStatus',
+    'coveredEventId',
+    'canonicalPersisted',
+    'contentOrigin',
+    'persistenceConflict',
+    'error',
+  ];
+  if (
+    !hasExactKeys(value, required) ||
+    !isNonEmptyString(value.generationId) ||
+    !isNonEmptyString(value.assistantMessageId) ||
+    !isNonEmptyString(value.model) ||
+    !isTerminalGenerationState(value.state as GenerationState) ||
+    value.terminalStatus !== value.state ||
+    !validVariant(value, true)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/** Alias used by consumers that name the DTO after its SSE event type. */
+export const isPhase6GenerationTerminalEvent = isGenerationTerminalEvent;
