@@ -74,6 +74,20 @@ export class DataPaths {
     return this.assertInside(path.join(this.systemDirectory(), 'sessions'));
   }
 
+  generationsDirectory(): string {
+    return this.assertInside(path.join(this.systemDirectory(), 'generations'));
+  }
+
+  generationCheckpointPath(generationId: string): string {
+    assertCanonicalUuid(generationId, 'generation id');
+    return this.assertInside(path.join(this.generationsDirectory(), `${generationId}.json`));
+  }
+
+  generationWalPath(generationId: string): string {
+    assertCanonicalUuid(generationId, 'generation id');
+    return this.assertInside(path.join(this.generationsDirectory(), `${generationId}.wal.jsonl`));
+  }
+
   sessionPath(tokenHash: string): string {
     if (!/^[0-9a-f]{64}$/.test(tokenHash)) {
       throw new PathValidationError('Session token hash must be lowercase SHA-256 hex');

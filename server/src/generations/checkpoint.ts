@@ -1,0 +1,417 @@
+import { isCanonicalUuid, type ConversationBlockStatus } from '@shared/conversation';
+import { isUnicodeScalarText, normalizeCanonicalModel } from '@shared/canonical-stream';
+import {
+  GenerationState,
+  isTerminalGenerationState,
+  type GenerationContentOrigin,
+  type GenerationError,
+  type GenerationState as GenerationStateValue,
+  type NoWriteCause,
+  type PersistenceConflict,
+  type TerminalGenerationState,
+} from '@shared/generation';
+
+export type CheckpointToolStatus = ConversationBlockStatus | 'active';
+
+/** The durable representation of an admitted invocation; body is partial/result text. */
+export interface CheckpointToolRecord {
+  id: string;
+  assistantId: string;
+  callId: string;
+  name: string;
+  arguments: string;
+  status: CheckpointToolStatus;
+  body: string;
+}
+
+export interface SafeErrorIntent {
+  code: string;
+}
+
+export interface CanonicalDisposition {
+  kind: 'canonical';
+}
+
+export interface NoWriteDisposition {
+  kind: 'no-write';
+  noWriteCause: NoWriteCause;
+}
+
+export type OutcomeDisposition = CanonicalDisposition | NoWriteDisposition;
+
+export interface OutcomeIntent {
+  winningState: TerminalGenerationState;
+  rootError: SafeErrorIntent | null;
+  disposition: OutcomeDisposition;
+}
+
+export interface RecoveryIntent {
+  winningState: 'interrupted';
+  rootError: SafeErrorIntent | null;
+  disposition: CanonicalDisposition;
+  tools: CheckpointToolRecord[];
+}
+
+export interface EventSkipRange {
+  start: number;
+  end: number;
+}
+
+/**
+ * Checkpoint fields are deliberately explicit. Optional fields are present
+ * only when their record class needs them; unknown keys are evidence conflicts.
+ */
+export interface GenerationCheckpoint {
+  ownerId: string;
+  conversationId: string;
+  generationId: string;
+  userMessageId: string;
+  assistantMessageId: string;
+  providerId: string;
+  model: string;
+  state: GenerationStateValue;
+  pendingCommit?: TerminalGenerationState;
+  request: unknown;
+  serializedRequest: string;
+  initialOutcome: 'accepted';
+  canonicalPersisted: boolean;
+  contentOrigin: GenerationContentOrigin;
+  persistenceConflict: PersistenceConflict | null;
+  noWriteCause?: NoWriteCause;
+  terminalEventId?: number;
+  terminalAt?: number;
+  evictedAt?: number;
+  evictionReason?: string;
+  epoch: number;
+  eventIdHighWater: number;
+  eventSkipRanges: EventSkipRange[];
+  walContentSnapshot: string;
+  walReasoningSnapshot: string;
+  walContentUtf8Bytes: number;
+  walReasoningUtf8Bytes: number;
+  walBytes: number;
+  tools: CheckpointToolRecord[];
+  outcome?: OutcomeIntent;
+  recoveryIntent?: RecoveryIntent;
+}
+
+export class CheckpointValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CheckpointValidationError';
+  }
+}
+
+function record(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function exact(value: Record<string, unknown>, keys: readonly string[]): boolean {
+  const actual = Object.keys(value).sort();
+  const expected = [...keys].sort();
+  return actual.length === expected.length && actual.every((key, index) => key === expected[index]);
+}
+
+function string(value: unknown, nonempty = true): value is string {
+  return typeof value === 'string' && (!nonempty || value.length > 0);
+}
+
+function safeCode(value: unknown): value is string {
+  return string(value) && !/[\u0000-\u001f\u007f]/.test(value);
+}
+
+function safeInt(value: unknown, minimum = 0): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= minimum;
+}
+
+function errorIntent(value: unknown): value is SafeErrorIntent | null {
+  return value === null || (record(value) && exact(value, ['code']) && safeCode(value.code));
+}
+
+function conflict(value: unknown): value is PersistenceConflict | null {
+  return (
+    value === null ||
+    (record(value) &&
+      exact(value, ['kind', 'safeCode']) &&
+      typeof value.kind === 'string' &&
+      [
+        'parent_deleted',
+        'malformed_parent',
+        'group_conflict',
+        'canonical_write_failed',
+        'recovery_required',
+      ].includes(value.kind) &&
+      safeCode(value.safeCode))
+  );
+}
+
+function disposition(value: unknown): value is OutcomeDisposition {
+  if (!record(value)) return false;
+  if (exact(value, ['kind']) && value.kind === 'canonical') return true;
+  return (
+    exact(value, ['kind', 'noWriteCause']) &&
+    value.kind === 'no-write' &&
+    typeof value.noWriteCause === 'string' &&
+    [
+      'parent_deleted',
+      'malformed_parent',
+      'group_conflict',
+      'canonical_write_failed',
+      'recovery_required',
+    ].includes(value.noWriteCause)
+  );
+}
+
+export function validateOutcomeIntent(value: unknown): asserts value is OutcomeIntent {
+  if (
+    !record(value) ||
+    !exact(value, ['winningState', 'rootError', 'disposition']) ||
+    !isTerminalGenerationState(value.winningState as GenerationStateValue) ||
+    !errorIntent(value.rootError) ||
+    !disposition(value.disposition)
+  ) {
+    throw new CheckpointValidationError('Invalid outcome intent');
+  }
+}
+
+export function validateToolRecord(value: unknown): asserts value is CheckpointToolRecord {
+  if (
+    !record(value) ||
+    !exact(value, ['id', 'assistantId', 'callId', 'name', 'arguments', 'status', 'body']) ||
+    !isCanonicalUuid(value.id) ||
+    !isCanonicalUuid(value.assistantId) ||
+    !string(value.callId) ||
+    !string(value.name) ||
+    !string(value.arguments) ||
+    !string(value.status) ||
+    !['active', 'complete', 'cancelled', 'failed', 'timed_out', 'interrupted'].includes(
+      value.status,
+    ) ||
+    !isUnicodeScalarText(value.body) ||
+    normalizeCanonicalModel(value.body) !== value.body
+  ) {
+    throw new CheckpointValidationError('Invalid checkpoint tool record');
+  }
+}
+
+export function validateRecoveryIntent(value: unknown): asserts value is RecoveryIntent {
+  if (
+    !record(value) ||
+    !exact(value, ['winningState', 'rootError', 'disposition', 'tools']) ||
+    value.winningState !== 'interrupted' ||
+    !errorIntent(value.rootError) ||
+    !record(value.disposition) ||
+    !exact(value.disposition, ['kind']) ||
+    value.disposition.kind !== 'canonical' ||
+    !Array.isArray(value.tools)
+  ) {
+    throw new CheckpointValidationError('Invalid recovery intent');
+  }
+  value.tools.forEach(validateToolRecord);
+}
+
+const CORE_KEYS = [
+  'ownerId',
+  'conversationId',
+  'generationId',
+  'userMessageId',
+  'assistantMessageId',
+  'providerId',
+  'model',
+  'state',
+  'request',
+  'serializedRequest',
+  'initialOutcome',
+  'canonicalPersisted',
+  'contentOrigin',
+  'persistenceConflict',
+  'epoch',
+  'eventIdHighWater',
+  'eventSkipRanges',
+  'walContentSnapshot',
+  'walReasoningSnapshot',
+  'walContentUtf8Bytes',
+  'walReasoningUtf8Bytes',
+  'walBytes',
+  'tools',
+] as const;
+const OPTIONAL_KEYS = [
+  'pendingCommit',
+  'noWriteCause',
+  'terminalEventId',
+  'terminalAt',
+  'evictedAt',
+  'evictionReason',
+  'outcome',
+  'recoveryIntent',
+] as const;
+
+function jsonSafe(value: unknown, seen = new Set<object>()): boolean {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return true;
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (typeof value !== 'object' || value === null) return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) return value.every((entry) => jsonSafe(entry, seen));
+  return Object.values(value).every((entry) => jsonSafe(entry, seen));
+}
+
+export function validateCheckpoint(value: unknown): asserts value is GenerationCheckpoint {
+  if (!record(value)) throw new CheckpointValidationError('Checkpoint must be an object');
+  const keys = Object.keys(value);
+  if (
+    !CORE_KEYS.every((key) => Object.prototype.hasOwnProperty.call(value, key)) ||
+    keys.some(
+      (key) =>
+        !(CORE_KEYS as readonly string[]).includes(key) &&
+        !(OPTIONAL_KEYS as readonly string[]).includes(key),
+    )
+  ) {
+    throw new CheckpointValidationError('Checkpoint keys are missing or unknown');
+  }
+  for (const key of [
+    'ownerId',
+    'conversationId',
+    'generationId',
+    'userMessageId',
+    'assistantMessageId',
+  ] as const) {
+    if (!isCanonicalUuid(value[key])) throw new CheckpointValidationError(`Invalid ${key}`);
+  }
+  if (
+    !string(value.providerId) ||
+    !string(value.model) ||
+    !string(value.serializedRequest, false)
+  ) {
+    throw new CheckpointValidationError('Invalid checkpoint provider/model/request');
+  }
+  if (!jsonSafe(value.request))
+    throw new CheckpointValidationError('Checkpoint request is not JSON-safe');
+  if (value.initialOutcome !== 'accepted')
+    throw new CheckpointValidationError('Invalid initial outcome');
+  if (!Object.values(GenerationState).includes(value.state as GenerationStateValue)) {
+    throw new CheckpointValidationError('Invalid generation state');
+  }
+  if (
+    value.pendingCommit !== undefined &&
+    !isTerminalGenerationState(value.pendingCommit as GenerationStateValue)
+  ) {
+    throw new CheckpointValidationError('Invalid pending commit');
+  }
+  if (typeof value.canonicalPersisted !== 'boolean' || !conflict(value.persistenceConflict)) {
+    throw new CheckpointValidationError('Invalid checkpoint disposition');
+  }
+  if (!['live', 'canonical', 'unpersisted'].includes(value.contentOrigin as string)) {
+    throw new CheckpointValidationError('Invalid content origin');
+  }
+  if (
+    value.canonicalPersisted
+      ? value.contentOrigin !== 'canonical' || value.persistenceConflict !== null
+      : value.contentOrigin === 'canonical'
+  ) {
+    throw new CheckpointValidationError('Checkpoint canonical metadata mismatch');
+  }
+  if (value.contentOrigin === 'live' && value.persistenceConflict !== null) {
+    throw new CheckpointValidationError('Live checkpoint cannot have a conflict');
+  }
+  if (value.contentOrigin === 'unpersisted' && value.persistenceConflict === null) {
+    throw new CheckpointValidationError('Unpersisted checkpoint requires conflict');
+  }
+  for (const key of ['terminalAt', 'evictedAt'] as const) {
+    if (value[key] !== undefined && !safeInt(value[key])) {
+      throw new CheckpointValidationError(`${key} must be non-negative safe-integer milliseconds`);
+    }
+  }
+  if (value.terminalEventId !== undefined && !safeInt(value.terminalEventId, 1)) {
+    throw new CheckpointValidationError('Terminal event id must be positive');
+  }
+  if (value.evictionReason !== undefined && !string(value.evictionReason)) {
+    throw new CheckpointValidationError('Invalid eviction reason');
+  }
+  if (!safeInt(value.epoch) || !safeInt(value.eventIdHighWater)) {
+    throw new CheckpointValidationError('Invalid checkpoint epoch/high-water');
+  }
+  if (!Array.isArray(value.eventSkipRanges))
+    throw new CheckpointValidationError('Invalid skip ranges');
+  let previousEnd = 0;
+  for (const range of value.eventSkipRanges) {
+    if (
+      !record(range) ||
+      !exact(range, ['start', 'end']) ||
+      !safeInt(range.start, 1) ||
+      !safeInt(range.end, 1) ||
+      range.start > range.end ||
+      range.start <= previousEnd
+    ) {
+      throw new CheckpointValidationError('Invalid event skip range');
+    }
+    previousEnd = range.end;
+  }
+  for (const key of ['walContentSnapshot', 'walReasoningSnapshot'] as const) {
+    if (!isUnicodeScalarText(value[key]) || normalizeCanonicalModel(value[key]) !== value[key]) {
+      throw new CheckpointValidationError(`Invalid ${key}`);
+    }
+  }
+  for (const key of ['walContentUtf8Bytes', 'walReasoningUtf8Bytes', 'walBytes'] as const) {
+    if (!safeInt(value[key])) throw new CheckpointValidationError(`Invalid ${key}`);
+  }
+  if (
+    Buffer.byteLength(value.walContentSnapshot as string) !== value.walContentUtf8Bytes ||
+    Buffer.byteLength(value.walReasoningSnapshot as string) !== value.walReasoningUtf8Bytes
+  ) {
+    throw new CheckpointValidationError('WAL snapshot byte length mismatch');
+  }
+  if (!Array.isArray(value.tools)) throw new CheckpointValidationError('Invalid checkpoint tools');
+  value.tools.forEach(validateToolRecord);
+  if (value.outcome !== undefined && value.recoveryIntent !== undefined) {
+    throw new CheckpointValidationError('Outcome and recoveryIntent are mutually exclusive');
+  }
+  if (value.outcome !== undefined) validateOutcomeIntent(value.outcome);
+  if (value.recoveryIntent !== undefined) validateRecoveryIntent(value.recoveryIntent);
+  const noWrite =
+    value.outcome?.disposition.kind === 'no-write'
+      ? value.outcome.disposition.noWriteCause
+      : undefined;
+  if (value.noWriteCause !== undefined && value.noWriteCause !== noWrite) {
+    throw new CheckpointValidationError('Top-level noWriteCause does not match outcome');
+  }
+  if (noWrite !== undefined && value.noWriteCause !== noWrite) {
+    throw new CheckpointValidationError('No-write outcome requires matching noWriteCause');
+  }
+  if (value.persistenceConflict !== null) {
+    if (value.noWriteCause === undefined || value.persistenceConflict.kind !== value.noWriteCause) {
+      throw new CheckpointValidationError('Conflict kind does not match noWriteCause');
+    }
+  }
+}
+
+export function serializeCheckpoint(value: GenerationCheckpoint): string {
+  validateCheckpoint(value);
+  return `${JSON.stringify(value)}\n`;
+}
+
+export function parseCheckpoint(text: string): GenerationCheckpoint {
+  let value: unknown;
+  try {
+    value = JSON.parse(text) as unknown;
+  } catch {
+    throw new CheckpointValidationError('Checkpoint is not valid JSON');
+  }
+  validateCheckpoint(value);
+  return value;
+}
+
+export function canonicalOutcome(
+  winningState: TerminalGenerationState,
+  rootError: GenerationError | null,
+): OutcomeIntent {
+  return { winningState, rootError, disposition: { kind: 'canonical' } };
+}
+
+export function noWriteOutcome(
+  winningState: TerminalGenerationState,
+  rootError: GenerationError | null,
+  noWriteCause: NoWriteCause,
+): OutcomeIntent {
+  return { winningState, rootError, disposition: { kind: 'no-write', noWriteCause } };
+}
